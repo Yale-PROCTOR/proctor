@@ -421,6 +421,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    testinfra_root = REPO_ROOT / "stages" / "test-infrastructure"
+    if (
+        not os.environ.get("PROCTOR_TESTINFRA_ROOT", "").strip()
+        and (testinfra_root / "pyproject.toml").is_file()
+    ):
+        os.environ["PROCTOR_TESTINFRA_ROOT"] = str(testinfra_root)
     try:
         orchestrate(
             args.config,
