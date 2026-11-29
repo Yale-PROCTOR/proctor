@@ -19,6 +19,7 @@ RUN apt-get update \
     git \
     libclang-dev \
     libedit-dev \
+    libpcre2-dev \
     libssl-dev \
     libz3-dev \
     llvm-dev \
