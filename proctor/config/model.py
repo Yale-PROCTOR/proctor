@@ -121,6 +121,7 @@ class StageEntry:
     timeout_s: int | None = None
     config: dict[str, Any] = field(default_factory=dict)
     llm: dict[str, Any] = field(default_factory=dict)
+    fallback_for: str | None = None
 
     @classmethod
     def from_dict(cls, stage_id: str, data: dict[str, Any]) -> StageEntry:
@@ -137,6 +138,13 @@ class StageEntry:
             not isinstance(timeout_s, int) or isinstance(timeout_s, bool)
         ):
             raise ConfigError(f"[stages.{stage_id}] timeout_s must be an integer")
+        fallback_for = data.get("fallback_for")
+        if fallback_for is not None and (
+            not isinstance(fallback_for, str) or not fallback_for.strip()
+        ):
+            raise ConfigError(
+                f"[stages.{stage_id}] fallback_for must be a non-empty stage id"
+            )
         config = data.get("config", {})
         if not isinstance(config, dict):
             raise ConfigError(f"[stages.{stage_id}.config] must be a table")
@@ -150,6 +158,7 @@ class StageEntry:
             timeout_s=timeout_s,
             config=config,
             llm=llm,
+            fallback_for=fallback_for,
         )
 
 

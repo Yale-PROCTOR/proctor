@@ -26,6 +26,7 @@ class InvocationResult:
     returncode: int
     duration_s: float
     timed_out: bool
+    launch_error: str | None = None
 
 
 def build_command(
@@ -57,14 +58,22 @@ def invoke_stage(
         env["PROCTOR_STAGE_DEADLINE_MONOTONIC"] = str(started + timeout_s)
 
     with stdout_log.open("ab") as out, stderr_log.open("ab") as err:
-        process = subprocess.Popen(
-            command,
-            cwd=stage_dir,
-            stdout=out,
-            stderr=err,
-            env=env,
-            start_new_session=True,  # own process group, so timeout kills children
-        )
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=stage_dir,
+                stdout=out,
+                stderr=err,
+                env=env,
+                start_new_session=True,  # own process group, so timeout kills children
+            )
+        except OSError as exc:
+            return InvocationResult(
+                returncode=-1,
+                duration_s=time.monotonic() - started,
+                timed_out=False,
+                launch_error=str(exc),
+            )
         try:
             process.wait(timeout=timeout_s)
         except subprocess.TimeoutExpired:

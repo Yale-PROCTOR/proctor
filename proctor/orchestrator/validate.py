@@ -47,9 +47,24 @@ def validate_pipeline(
     result = ValidationResult()
     validated: list[ValidatedStage] = []
     available = set(provided) if provided is not None else set(config.run.provides)
+    primary_inputs: set[str] = set()
 
-    for resolved in resolve_stages(config, root):
+    resolved_stages = resolve_stages(config, root)
+    for index, resolved in enumerate(resolved_stages):
         stage_id = resolved.id
+        fallback_for = resolved.entry.fallback_for
+        if fallback_for is not None:
+            if index == 0 or resolved_stages[index - 1].id != fallback_for:
+                result.errors.append(
+                    f"stage '{stage_id}' must immediately follow its enabled "
+                    f"fallback target '{fallback_for}'"
+                )
+                continue
+            if resolved_stages[index - 1].entry.fallback_for is not None:
+                result.errors.append(
+                    f"stage '{stage_id}' cannot be a fallback for another fallback"
+                )
+                continue
         if not resolved.stage_dir.is_dir():
             result.errors.append(
                 f"stage '{stage_id}': directory {resolved.stage_dir} does not "
@@ -68,15 +83,26 @@ def validate_pipeline(
                 f"'{manifest.id}' (config key wins for wiring)"
             )
 
+        inputs = available if fallback_for is None else primary_inputs
         for kind, level in manifest.requires.items():
-            if level == "required" and kind not in available:
+            if level == "required" and kind not in inputs:
+                reason = (
+                    f"it is unavailable before '{fallback_for}'"
+                    if fallback_for is not None
+                    else "no earlier stage produces it and the runner does not provide it"
+                )
                 result.errors.append(
-                    f"stage '{stage_id}' requires '{kind}' but no earlier "
-                    f"stage produces it and the runner does not provide it"
+                    f"stage '{stage_id}' requires '{kind}' but {reason}"
                 )
 
-        for kind in manifest.produced_kinds():
-            available.add(kind)
+        if fallback_for is None:
+            primary_inputs = available.copy()
+            available.update(manifest.produced_kinds())
+        else:
+            # Later stages can require only artifacts available on both branches.
+            available.intersection_update(
+                primary_inputs.union(manifest.produced_kinds())
+            )
 
         validated.append(ValidatedStage(resolved=resolved, manifest=manifest))
 

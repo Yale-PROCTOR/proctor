@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import shutil
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -58,7 +58,7 @@ class RunError(Exception):
 @dataclass(frozen=True)
 class StageResult:
     stage_id: str
-    status: str  # success | failure | skipped | reused
+    status: str  # success | failure | skipped | reused | recovered
     duration_s: float = 0.0
     error: str | None = None
     rust_project: Path | None = None
@@ -73,7 +73,10 @@ class RunResult:
 
     @property
     def ok(self) -> bool:
-        return all(s.status in ("success", "skipped", "reused") for s in self.stages)
+        return all(
+            s.status in ("success", "skipped", "reused", "recovered")
+            for s in self.stages
+        )
 
 
 def make_run_id(name: str) -> str:
@@ -239,6 +242,11 @@ def execute_run(
     prompts_dir = root / "proctor" / "prompts" / "templates"
     upstream_key: str | None = None
     reuse_active = resume
+    fallback_targets = {
+        v.resolved.entry.fallback_for
+        for v in validated_stages
+        if v.resolved.entry.fallback_for is not None
+    }
 
     for validated in validated_stages:
         stage_id = validated.resolved.id
@@ -246,6 +254,20 @@ def execute_run(
         index = validated.resolved.index
         stage_run_dir = run_dir / "stages" / f"{index:02d}-{stage_id}"
         rust_project = None
+
+        if force_from == stage_id:
+            reuse_active = False
+
+        # Validation places the primary immediately before its fallback.
+        fallback_for = entry.fallback_for
+        if fallback_for is not None and result_summary.stages[-1].status != "failure":
+            if stage_run_dir.exists():
+                shutil.rmtree(stage_run_dir)
+            events.emit("stage_skipped", stage_id=stage_id, fallback_for=fallback_for)
+            result_summary.stages.append(
+                StageResult(stage_id=stage_id, status="skipped")
+            )
+            continue
 
         fingerprint = stage_fingerprint(validated.resolved.stage_dir)
         cfg_hash = config_hash(
@@ -256,9 +278,6 @@ def execute_run(
         )
         key = chain_key(stage_id, fingerprint, cfg_hash, upstream_key)
         upstream_key = key
-
-        if force_from is not None and stage_id == force_from:
-            reuse_active = False
 
         if reuse_active:
             checkpoint = read_checkpoint(stage_run_dir)
@@ -337,7 +356,9 @@ def execute_run(
 
         error: str | None = None
         status = "failure"
-        if invocation.timed_out:
+        if invocation.launch_error is not None:
+            error = f"could not launch stage: {invocation.launch_error}"
+        elif invocation.timed_out:
             error = f"timed out after {entry.timeout_s}s (process group killed)"
         else:
             try:
@@ -391,6 +412,20 @@ def execute_run(
                     status = "skipped"
 
         write_checkpoint(stage_run_dir, key, status)
+        events.emit(
+            "stage_finished",
+            stage_id=stage_id,
+            status=status,
+            duration_s=round(invocation.duration_s, 3),
+            error=error,
+        )
+        if fallback_for is not None and status == "success":
+            result_summary.stages[-1] = replace(
+                result_summary.stages[-1], status="recovered"
+            )
+            events.emit(
+                "stage_recovered", stage_id=fallback_for, fallback_stage_id=stage_id
+            )
         result_summary.stages.append(
             StageResult(
                 stage_id=stage_id,
@@ -400,19 +435,15 @@ def execute_run(
                 rust_project=rust_project,
             )
         )
-        events.emit(
-            "stage_finished",
-            stage_id=stage_id,
-            status=status,
-            duration_s=round(invocation.duration_s, 3),
-            error=error,
+        failed = status == "failure" or (
+            fallback_for is not None and status == "skipped"
         )
-
-        if status == "failure" and config.run.on_stage_failure == "stop":
-            _finish_metrics(config, run_dir, metrics_api)
-            events.emit("run_finished", run_id=run_id, ok=False)
-            result_summary.final = dict(state)
-            return result_summary
+        if (
+            failed
+            and config.run.on_stage_failure == "stop"
+            and stage_id not in fallback_targets
+        ):
+            break
 
     result_summary.final = dict(state)
     _finish_metrics(config, run_dir, metrics_api)

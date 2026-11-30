@@ -77,6 +77,15 @@ def test_pipeline_config_parses() -> None:
     assert config.stages["b"].llm == {"model": "override"}
 
 
+@pytest.mark.parametrize("value", [True, "", " ", ["a"]])
+def test_fallback_for_requires_a_stage_id(value: object) -> None:
+    data = _pipeline_dict()
+    assert isinstance(data["stages"], dict)
+    data["stages"]["b"]["fallback_for"] = value
+    with pytest.raises(ConfigError, match="fallback_for must be a non-empty stage id"):
+        PipelineConfig.from_dict(data)
+
+
 def test_no_fail_defaults_to_false() -> None:
     assert PipelineConfig.from_dict(_pipeline_dict()).run.no_fail is False
 

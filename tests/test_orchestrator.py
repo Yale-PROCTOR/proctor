@@ -146,6 +146,175 @@ def test_failure_continue_policy(tmp_path: Path, no_fail: bool) -> None:
     assert envelope.inputs.rust_project == result.run_dir / "inputs" / "rust"
 
 
+def _fallback_config(
+    local: str, repair: str, *, on_failure: str = "stop"
+) -> PipelineConfig:
+    raw = _config(
+        {
+            "discipline": {},
+            "local": {"behavior": local},
+            "repair": {"behavior": repair},
+            "idiomaticity": {},
+        },
+        on_failure=on_failure,
+    ).raw
+    raw["stages"]["repair"]["fallback_for"] = "local"
+    if local == "hang":
+        raw["stages"]["local"]["timeout_s"] = 1
+    return PipelineConfig.from_dict(raw)
+
+
+@pytest.mark.parametrize(
+    ("local", "status", "input_index"), [("ok", "success", 1), ("skip", "skipped", 0)]
+)
+def test_fallback_skipped_after_primary_success_or_skip(
+    tmp_path: Path, local: str, status: str, input_index: int
+) -> None:
+    result = _start(
+        _fallback_config(local, "fail"), tmp_path, _source_project(tmp_path)
+    )
+
+    assert result.ok
+    assert [s.status for s in result.stages] == [
+        "success",
+        status,
+        "skipped",
+        "success",
+    ]
+    stages_dir = result.run_dir / "stages"
+    assert not (stages_dir / "02-repair").exists()
+    envelope = StageInput.read(stages_dir / "03-idiomaticity" / "stage_input.json")
+    assert envelope.inputs.rust_project == result.stages[input_index].rust_project
+
+
+@pytest.mark.parametrize("local", ["fail", "hang", "bad_output"])
+def test_successful_fallback_recovers_primary(tmp_path: Path, local: str) -> None:
+    result = _start(_fallback_config(local, "ok"), tmp_path, _source_project(tmp_path))
+
+    assert result.ok
+    assert [s.status for s in result.stages] == [
+        "success",
+        "recovered",
+        "success",
+        "success",
+    ]
+    assert result.stages[1].error
+    stages_dir = result.run_dir / "stages"
+    primary = StageInput.read(stages_dir / "01-local" / "stage_input.json")
+    fallback = StageInput.read(stages_dir / "02-repair" / "stage_input.json")
+    idm = StageInput.read(stages_dir / "03-idiomaticity" / "stage_input.json")
+    assert (
+        primary.inputs.rust_project
+        == fallback.inputs.rust_project
+        == result.stages[0].rust_project
+    )
+    assert idm.inputs.rust_project == result.stages[2].rust_project
+    assert result.final["rust_project"] == result.stages[3].rust_project
+
+    events = read_events(result.run_dir / "events.jsonl")
+    assert any(
+        e["event"] == "stage_finished"
+        and e["stage_id"] == "local"
+        and e["status"] == "failure"
+        for e in events
+    )
+    assert any(
+        e["event"] == "stage_recovered"
+        and e["stage_id"] == "local"
+        and e["fallback_stage_id"] == "repair"
+        for e in events
+    )
+
+
+@pytest.mark.parametrize(
+    ("repair", "status"), [("fail", "failure"), ("skip", "skipped")]
+)
+@pytest.mark.parametrize("on_failure", ["stop", "continue"])
+def test_unsuccessful_fallback_obeys_failure_policy(
+    tmp_path: Path, repair: str, status: str, on_failure: str
+) -> None:
+    result = _start(
+        _fallback_config("fail", repair, on_failure=on_failure),
+        tmp_path,
+        _source_project(tmp_path),
+    )
+
+    assert not result.ok
+    assert [s.status for s in result.stages[:3]] == ["success", "failure", status]
+    idm_dir = result.run_dir / "stages" / "03-idiomaticity"
+    if on_failure == "continue":
+        envelope = StageInput.read(idm_dir / "stage_input.json")
+        assert envelope.inputs.rust_project == result.stages[0].rust_project
+        assert result.stages[3].status == "success"
+        assert result.final["rust_project"] == result.stages[3].rust_project
+    else:
+        assert len(result.stages) == 3
+        assert not idm_dir.exists()
+        assert result.final["rust_project"] == result.stages[0].rust_project
+
+
+@pytest.mark.parametrize(("broken", "input_index"), [("local", 2), ("repair", 0)])
+def test_fallback_handles_stage_launch_failure(
+    tmp_path: Path, broken: str, input_index: int
+) -> None:
+    broken_stage = tmp_path / "broken"
+    broken_stage.mkdir()
+    (broken_stage / "stage.toml").write_text(
+        'id = "broken"\nversion = "0.1.0"\nexec = ["./missing-executable"]\n'
+        '[requires]\nrust_project = "required"\n[produces]\nrust_project = true\n'
+    )
+    raw = _fallback_config("fail", "ok", on_failure="continue").raw
+    raw["stages"][broken]["uses"] = str(broken_stage)
+    result = _start(PipelineConfig.from_dict(raw), tmp_path, _source_project(tmp_path))
+
+    failed = next(s for s in result.stages if s.stage_id == broken)
+    assert "could not launch stage" in (failed.error or "")
+    assert result.ok == (broken == "local")
+    idm = StageInput.read(
+        result.run_dir / "stages" / "03-idiomaticity" / "stage_input.json"
+    )
+    assert idm.inputs.rust_project == result.stages[input_index].rust_project
+
+
+def test_resume_reevaluates_fallback_after_retrying_primary(tmp_path: Path) -> None:
+    first = _start(_fallback_config("fail", "ok"), tmp_path, _source_project(tmp_path))
+    run_dir = first.run_dir
+    fallback_dir = run_dir / "stages" / "02-repair"
+    assert fallback_dir.is_dir()
+
+    retried = resume_run(run_dir, tmp_path)
+    assert [s.status for s in retried.stages] == [
+        "reused",
+        "recovered",
+        "success",
+        "success",
+    ]
+
+    run_toml = run_dir / "run.toml"
+    run_toml.write_text(
+        run_toml.read_text().replace('behavior = "fail"', 'behavior = "ok"')
+    )
+    fixed = resume_run(run_dir, tmp_path)
+
+    assert fixed.ok
+    assert [s.status for s in fixed.stages] == [
+        "reused",
+        "success",
+        "skipped",
+        "success",
+    ]
+    assert not fallback_dir.exists()
+    idm = StageInput.read(run_dir / "stages" / "03-idiomaticity" / "stage_input.json")
+    assert idm.inputs.rust_project == fixed.stages[1].rust_project
+    reused = resume_run(run_dir, tmp_path)
+    assert [s.status for s in reused.stages] == [
+        "reused",
+        "reused",
+        "skipped",
+        "reused",
+    ]
+
+
 def test_skipped_forwards_input(tmp_path: Path) -> None:
     config = _config({"a": {"behavior": "skip"}, "b": {"marker": "B"}})
     result = _start(config, tmp_path, _source_project(tmp_path))

@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from proctor.config.model import PipelineConfig
 from proctor.orchestrator.validate import validate_pipeline
 
@@ -63,6 +65,62 @@ def test_missing_producer_rejected(tmp_path: Path) -> None:
     result, _ = validate_pipeline(_config(["repair"]), tmp_path)
     assert not result.ok
     assert "requires 'rust_project'" in result.errors[0]
+
+
+@pytest.mark.parametrize("target", ["missing", "disabled", "out_of_order", "fallback"])
+def test_fallback_must_follow_an_enabled_primary(tmp_path: Path, target: str) -> None:
+    for stage_id in ("primary", "repair", "finish"):
+        _write_stage(tmp_path, stage_id)
+    raw = _config(["primary", "repair", "finish"]).raw
+    raw["stages"]["repair"]["fallback_for"] = "primary"
+    if target == "missing":
+        raw["stages"]["repair"]["fallback_for"] = "missing"
+    elif target == "disabled":
+        raw["stages"]["primary"]["enabled"] = False
+    elif target == "out_of_order":
+        raw["pipeline"]["order"] = ["primary", "finish", "repair"]
+    else:
+        raw["stages"]["finish"]["fallback_for"] = "repair"
+
+    result, _ = validate_pipeline(PipelineConfig.from_dict(raw), tmp_path)
+
+    error = (
+        "fallback for another fallback"
+        if target == "fallback"
+        else "immediately follow"
+    )
+    assert len(result.errors) == 1 and error in result.errors[0]
+
+
+def test_fallback_cannot_require_an_artifact_from_its_primary(tmp_path: Path) -> None:
+    _write_stage(tmp_path, "primary", produces={"rust_project": True})
+    _write_stage(tmp_path, "repair", requires={"rust_project": "required"})
+    raw = _config(["primary", "repair"]).raw
+    raw["stages"]["repair"]["fallback_for"] = "primary"
+
+    result, _ = validate_pipeline(PipelineConfig.from_dict(raw), tmp_path)
+
+    assert result.errors == [
+        "stage 'repair' requires 'rust_project' but it is unavailable before 'primary'"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("primary_produces", "fallback_produces"),
+    [(True, True), (True, False), (False, True)],
+)
+def test_required_downstream_artifact_must_be_available_on_both_paths(
+    tmp_path: Path, primary_produces: bool, fallback_produces: bool
+) -> None:
+    _write_stage(tmp_path, "primary", produces={"rust_project": primary_produces})
+    _write_stage(tmp_path, "repair", produces={"rust_project": fallback_produces})
+    _write_stage(tmp_path, "finish", requires={"rust_project": "required"})
+    raw = _config(["primary", "repair", "finish"]).raw
+    raw["stages"]["repair"]["fallback_for"] = "primary"
+
+    result, _ = validate_pipeline(PipelineConfig.from_dict(raw), tmp_path)
+
+    assert result.ok == (primary_produces and fallback_produces), result.errors
 
 
 def test_rule_set_chain(tmp_path: Path) -> None:
