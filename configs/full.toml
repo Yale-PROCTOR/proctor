@@ -88,21 +88,21 @@ axm_vector_timeout_s = 300.0
 
 [stages.local_transformation]
 uses = "stages/local-transformation"
-timeout_s = 864000
+timeout_s = 86400
 
 [stages.local_transformation.config]
 workers = 32
 dump_llm_exchanges = false
 testinfra_dir = "../test-infrastructure"
 max_validation_repairs = 8
-validation_timeout_s = 3600
+validation_timeout_s = 14400
 validation_repair_agent = "opencode"
 validation_repair_model = "openrouter/openai/gpt-6.1-sol"
-validation_repair_timeout_s = 86400
+validation_repair_timeout_s = 14400
 
 [stages.crat_repair]
 uses = "stages/crat-repair"
-timeout_s = 14400
+timeout_s = 86400
 fallback_for = "local_transformation"
 
 [stages.crat_repair.config]

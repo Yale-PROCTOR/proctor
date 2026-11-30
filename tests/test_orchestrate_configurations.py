@@ -106,9 +106,14 @@ def _config_file(tmp_path: Path, *later_stages: str) -> Path:
     return config
 
 
-@pytest.mark.parametrize("flag_count", [1, 5])
+@pytest.mark.parametrize(
+    "flag_count, multiple_presets", [(1, False), (1, True), (5, False)]
+)
 def test_translation_and_merge(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag_count: int
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag_count: int,
+    multiple_presets: bool,
 ) -> None:
     config = _config_file(tmp_path)
     case = tmp_path / "source" / "test_case"
@@ -121,6 +126,13 @@ def test_translation_and_merge(
     (case / "configuration.json").write_text(
         json.dumps({"configurable_variables": parameters})
     )
+    if multiple_presets:
+        (case.parent / "CMakeLists.txt").write_text("add_subdirectory(test_case)\n")
+        (case.parent / "CMakePresets.json").write_text(
+            '{"version":3,"configurePresets":[{"name":"test"}],'
+            '"buildPresets":[{"name":"test","configurePreset":"test"},'
+            '{"name":"other","configurePreset":"test"}]}'
+        )
     archive_path = tmp_path / "sample.tar.gz"
     with tarfile.open(archive_path, "w:gz") as archive:
         archive.add(case.parent, arcname="bundle")
@@ -197,6 +209,59 @@ def test_translation_and_merge(
     assert cargo["features"]["default"] == (
         ["MODE_safe"] if pinned else ["FLAG_0", "MODE_safe"]
     )
+
+
+def test_fixed_preset_takes_precedence_over_configuration_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _config_file(tmp_path)
+    project = tmp_path / "project"
+    case = project / "test_case"
+    case.mkdir(parents=True)
+    (case / "CMakeLists.txt").touch()
+    (case / "configuration.json").write_text(
+        '{"configurable_variables":{"DEBUG":[true,false]}}'
+    )
+    (project / "CMakeLists.txt").write_text("add_subdirectory(test_case)\n")
+    (project / "CMakePresets.json").write_text(
+        '{"version":3,"configurePresets":[{"name":"fixed","cacheVariables":'
+        '{"DEBUG":false}}],"buildPresets":[{"name":"test","configurePreset":"fixed"}]}'
+    )
+    archive_path = tmp_path / "sample.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        archive.add(project, arcname=".")
+    calls = []
+
+    def translate(
+        variant: PipelineConfig, root: Path, *, run_dir: Path, **kwargs: Any
+    ) -> RunResult:
+        assert variant.stages["translate"].config == {
+            "preset": "fixed",
+            "cmake_cache_variables": {"UNRELATED": "kept"},
+        }
+        calls.append(run_dir)
+        crate = run_dir / "rust"
+        crate.mkdir(parents=True)
+        (crate / "Cargo.toml").write_text('[package]\nname = "sample"\n')
+        return RunResult(
+            run_dir.name,
+            run_dir,
+            [StageResult("translate", "success", rust_project=crate)],
+            final={"rust_project": crate},
+        )
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("unexpected configure probe or merge for a fixed configuration")
+
+    monkeypatch.setattr(orchestrate, "start_run", translate)
+    monkeypatch.setattr(orchestrate, "cmake_defaults", unexpected)
+    monkeypatch.setattr(orchestrate, "run_merge", unexpected)
+    output = tmp_path / "translated_rust"
+
+    orchestrate.orchestrate([config], archive_path, None, output, jobs=2)
+
+    assert len(calls) == 1
+    assert (output / "Cargo.toml").read_text() == '[package]\nname = "sample"\n'
 
 
 def test_c2rust_failure_in_one_configuration_does_not_publish(

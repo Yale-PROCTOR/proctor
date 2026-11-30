@@ -71,6 +71,23 @@ def prepare_project(source: Path, work: Path) -> tuple[Path, str]:
     return project, case_name
 
 
+def fixed_configure_preset(project: Path) -> str | None:
+    path = project / "CMakePresets.json"
+    if not path.is_file() or cmake_source(project) != project:
+        return None
+    document = json.loads(path.read_text(encoding="utf-8"))
+    build_presets = document.get("buildPresets") if isinstance(document, dict) else None
+    if not isinstance(build_presets, list) or len(build_presets) != 1:
+        return None
+    preset = build_presets[0]
+    if not isinstance(preset, dict) or preset.get("name") != "test":
+        return None
+    configure_preset = preset.get("configurePreset")
+    if not isinstance(configure_preset, str) or not configure_preset:
+        raise ConfigError(f"{path}: build preset 'test' must specify a configurePreset")
+    return configure_preset
+
+
 def read_parameters(project: Path) -> dict[str, list[BuildValue]]:
     path = project / "test_case" / "configuration.json"
     if not path.exists():
@@ -278,7 +295,8 @@ def orchestrate(
         work = Path(temp)
         project, case_name = prepare_project(input_c, work)
         inputs["c_project"] = project
-        parameters = read_parameters(project)
+        fixed_preset = fixed_configure_preset(project)
+        parameters = {} if fixed_preset is not None else read_parameters(project)
         selected, ignore_boolean = combinations(parameters)
         adapters = [
             stage.resolved.entry for stage in stages if stage.manifest.id == "c2rust"
@@ -293,6 +311,13 @@ def orchestrate(
             adapter = adapters[0]
             if not isinstance(adapter.config.get("cmake_cache_variables", {}), dict):
                 raise ConfigError("C2Rust cmake_cache_variables must be a table")
+        elif fixed_preset is not None and adapters:
+            preset_overrides = {
+                entry.id: {"config": {"preset": fixed_preset}} for entry in adapters
+            }
+            config = PipelineConfig.from_dict(
+                deep_merge(config.raw, {"stages": preset_overrides})
+            )
 
         run_root = (
             REPO_ROOT / config.run.output_dir / make_run_id(case_name)
