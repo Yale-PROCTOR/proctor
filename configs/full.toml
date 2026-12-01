@@ -107,6 +107,7 @@ fallback_for = "local_transformation"
 
 [stages.crat_repair.config]
 enable_interface = true
+skip_andersen_for_large_projects = true
 agent = "opencode"
 model = "openrouter/openai/gpt-6.1-sol"
 max_repair_attempts = 3

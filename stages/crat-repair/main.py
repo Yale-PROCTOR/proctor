@@ -19,6 +19,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
+from stat import S_ISREG
 from typing import Any
 
 from proctor.contracts import StageInput, StageOutput
@@ -28,6 +29,7 @@ from proctor.contracts.stage_io import (
     PromptUse,
     UsageSummary,
 )
+from proctor.crat import MAX_ANDERSEN_SOURCE_BYTES
 
 STAGE_ID = "crat_repair"
 STAGE_VERSION = "0.1.0"
@@ -62,8 +64,16 @@ PASS_PLAN = (
     ("split", ()),
     ("bin", ()),
 )
+ANDERSEN_DEPENDENT_PASSES = {
+    "outparam",
+    "punning",
+    "pointer-struct-arrays",
+    "pointer-struct-param-fields",
+    "pointer-array-local-provenance",
+}
 DEFAULTS = {
     "enable_interface": False,
+    "skip_andersen_for_large_projects": False,
     "agent": "opencode",
     "model": None,
     "max_repair_attempts": 3,
@@ -197,8 +207,9 @@ def resolve_config(raw: dict[str, Any]) -> dict[str, Any]:
             f"unknown crat-repair configuration: {', '.join(sorted(unknown))}"
         )
     config = {**DEFAULTS, **raw}
-    if not isinstance(config["enable_interface"], bool):
-        raise StageFailure("enable_interface must be a boolean")
+    for name in ("enable_interface", "skip_andersen_for_large_projects"):
+        if not isinstance(config[name], bool):
+            raise StageFailure(f"{name} must be a boolean")
     attempts = config["max_repair_attempts"]
     if type(attempts) is not int or attempts < 1:
         raise StageFailure("max_repair_attempts must be a positive integer")
@@ -223,6 +234,19 @@ def resolve_config(raw: dict[str, Any]) -> dict[str, Any]:
     for name in ("crat_dir", "testinfra_dir"):
         config[name] = str((STAGE_DIR / config[name]).resolve())
     return config
+
+
+def library_source_size(project: Path) -> int | None:
+    try:
+        cargo = tomllib.loads((project / "Cargo.toml").read_text(encoding="utf-8"))
+        lib = cargo.get("lib")
+        path = lib.get("path") if isinstance(lib, dict) else None
+        if not isinstance(path, str) or not path:
+            return None
+        source = (project / path).stat()
+        return source.st_size if S_ISREG(source.st_mode) else None
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
 
 
 def cargo_environment(target: Path) -> dict[str, str]:
@@ -826,11 +850,25 @@ def run_stage(stage_input: StageInput) -> StageOutput:
 
         require_success(build(current), "initial Cargo build")
         binary, crat_env = build_crat(config, log)
+        andersen_skip_reason = None
         for plugin, flags in PASS_PLAN:
             if plugin == "interface" and not config["enable_interface"]:
                 continue
+            if plugin == "outparam" and config["skip_andersen_for_large_projects"]:
+                source_size = library_source_size(current)
+                if source_size is not None and source_size > MAX_ANDERSEN_SOURCE_BYTES:
+                    andersen_skip_reason = (
+                        f"library source is {source_size} bytes, exceeding the "
+                        f"{MAX_ANDERSEN_SOURCE_BYTES}-byte Andersen cutoff"
+                    )
             record = {"pass": plugin, "status": "failure", "repair_calls": 0}
             records.append(record)
+            if andersen_skip_reason is not None:
+                if plugin in ANDERSEN_DEPENDENT_PASSES:
+                    record.update(status="skipped", reason=andersen_skip_reason)
+                    continue
+                if plugin == "pointer":
+                    flags += ("--pointer-skip-andersen",)
             pass_root = work / plugin
             pass_root.mkdir()
             candidate = pass_root / current.name

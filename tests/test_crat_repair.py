@@ -62,6 +62,7 @@ def envelope(tmp_path: Path) -> StageInput:
 class FakeTools:
     def __init__(self) -> None:
         self.commands: list[tuple[list[str], Path, dict[str, str], float]] = []
+        self.library_path = Path("lib.rs")
         self.failed_pass: str | None = None
         self.broken_pass: str | None = None
         self.repairs_needed = 1
@@ -89,7 +90,7 @@ class FakeTools:
             source = Path(command[-1])
             target = Path(command[command.index("-o") + 1]) / source.name
             shutil.copytree(source, target)
-            with (target / "lib.rs").open("a") as stream:
+            with (target / self.library_path).open("a") as stream:
                 stream.write(f"// {name}\n")
             if name == "expand":
                 for harness in self.harnesses:
@@ -114,7 +115,11 @@ class FakeTools:
             return STAGE.CommandResult(0)
         if command[:2] == ["cargo", "metadata"]:
             targets = [
-                {"kind": ["lib"], "name": "fixture", "src_path": str(cwd / "lib.rs")}
+                {
+                    "kind": ["lib"],
+                    "name": "fixture",
+                    "src_path": str(cwd / self.library_path),
+                }
             ]
             if self.binary and (cwd / "main.rs").exists():
                 targets.append(
@@ -288,6 +293,88 @@ def test_fixed_pipeline_builds_each_pass_and_preserves_input(
     StageOutput.from_dict(output.to_dict())
 
 
+@pytest.mark.parametrize(
+    ("enabled", "size_offset", "skip"),
+    [
+        (True, -1, False),
+        (True, 0, False),
+        (True, 1, True),
+        (False, 1, False),
+        (True, None, False),
+    ],
+)
+def test_andersen_cutoff_uses_preprocessed_cargo_library_once(
+    envelope, tools, monkeypatch, enabled, size_offset, skip
+):
+    cutoff = 14 * 1024 * 1024
+    source = envelope.inputs.rust_project
+    tools.library_path = Path("translated.rs")
+    (source / "lib.rs").rename(source / tools.library_path)
+    manifest = source / "Cargo.toml"
+    manifest.write_text(manifest.read_text().replace('"lib.rs"', '"translated.rs"'))
+
+    measured = []
+    library_source_size = STAGE.library_source_size
+
+    def measure(project):
+        measured.append(project)
+        return library_source_size(project)
+
+    def run_command(command, **kwargs):
+        result = tools.run_command(command, **kwargs)
+        if "--pass" in command:
+            name = command[command.index("--pass") + 1]
+            candidate = Path(command[command.index("-o") + 1]) / Path(command[-1]).name
+            if name == "preprocess" and size_offset is None:
+                cargo = candidate / "Cargo.toml"
+                cargo.write_text(
+                    cargo.read_text().replace('path = "translated.rs"\n', "")
+                )
+            elif name in {"preprocess", "enum"}:
+                with (candidate / tools.library_path).open("r+b") as library:
+                    library.truncate(
+                        cutoff + size_offset if name == "preprocess" else 1
+                    )
+        return result
+
+    monkeypatch.setattr(STAGE, "library_source_size", measure)
+    monkeypatch.setattr(STAGE, "run_command", run_command)
+    output = STAGE.run_stage(
+        replace(
+            envelope,
+            config={**envelope.config, "skip_andersen_for_large_projects": enabled},
+        )
+    )
+    assert output.status == "success", output.error
+    assert measured == (
+        [envelope.framework.workdir / "preprocess/project"] if enabled else []
+    )
+    skipped = (
+        [
+            "outparam",
+            "punning",
+            "pointer-struct-arrays",
+            "pointer-struct-param-fields",
+            "pointer-array-local-provenance",
+        ]
+        if skip
+        else []
+    )
+    assert tools.passes == [
+        name
+        for name, _ in STAGE.PASS_PLAN
+        if name != "interface" and name not in skipped
+    ]
+    pointer = next(
+        cmd for cmd, *_ in tools.commands if "--pointer-skip-preprocessing" in cmd
+    )
+    assert ("--pointer-skip-andersen" in pointer) is skip
+    skipped_records = [r for r in output.metadata["passes"] if r["status"] == "skipped"]
+    assert [r["pass"] for r in skipped_records] == skipped
+    assert output.metrics["skipped_passes"] == len(skipped)
+    assert all(f"{cutoff + 1} bytes" in r["reason"] for r in skipped_records)
+
+
 def test_failed_crat_output_is_discarded_before_next_pass(envelope, tools):
     tools.failed_pass = "extern"
     output = STAGE.run_stage(envelope)
@@ -391,6 +478,7 @@ def test_feature_gated_binary_must_actually_build(envelope, tools):
         {"final_pass": "bin"},
         {"pass_args": {}},
         {"enable_interface": "true"},
+        {"skip_andersen_for_large_projects": "true"},
         {"max_repair_attempts": True},
         {"max_repair_attempts": 0},
         {"max_validation_repairs": True},

@@ -12,6 +12,7 @@ rust_project = true
 
 [config]
 enable_interface = { type = "bool", default = false, doc = "run the interface pass between simpl and unsafe" }
+skip_andersen_for_large_projects = { type = "bool", default = false, doc = "skip Andersen analysis when the expanded library source exceeds 14 MiB" }
 agent = { type = "string", default = "opencode", doc = "discipline-repair coding agent driver" }
 model = { type = "string", doc = "agent model identifier, including the provider prefix for OpenCode" }
 max_repair_attempts = { type = "integer", default = 3, doc = "maximum agent invocations for each failed pass build" }

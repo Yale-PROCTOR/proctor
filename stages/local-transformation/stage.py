@@ -75,6 +75,7 @@ from proctor.contracts import (
     UsageSummary,
 )
 from proctor.contracts.manifest import ManifestError, ProjectManifest
+from proctor.crat import MAX_ANDERSEN_SOURCE_BYTES
 from proctor.llm.client import LlmClient, RateLimiter
 from proctor.llm.types import Request, Response
 from proctor.usage.pricing import PricingTable
@@ -83,7 +84,6 @@ from proctor.usage.tracker import UsageTracker, read_usage
 STAGE_ID = "local_transformation"
 STAGE_VERSION = "0.1.0"
 CONTEXT_LIMIT = 100_000
-MAX_ANDERSEN_SOURCE_BYTES = 14 * 1024 * 1024
 MAX_FUNCTION_TARGET_CHARS = 1_000_000
 CARGO_VERSION_COMPONENT_MAX = (1 << 64) - 1
 REQUIRED_CRATES_IO_DEPENDENCIES = (
