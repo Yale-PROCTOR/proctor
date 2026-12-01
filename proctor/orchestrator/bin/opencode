@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+if [ "${1-}" = run ]; then
+    db_dir=$(mktemp -d "$PROCTOR_OPENCODE_WORKDIR/db-XXXXXXXXXX")
+    export OPENCODE_DB="$db_dir/opencode.db"
+fi
+
+# The stage owns cleanup so OpenCode can keep the PID used by timeout handlers.
+exec "$PROCTOR_OPENCODE_EXECUTABLE" "$@"

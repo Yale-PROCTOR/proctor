@@ -309,7 +309,8 @@ def execute_run(
         # (Re)execute: clear any stale stage dir from a previous attempt.
         if stage_run_dir.exists():
             shutil.rmtree(stage_run_dir)
-        (stage_run_dir / "work").mkdir(parents=True)
+        workdir = stage_run_dir / "work"
+        workdir.mkdir(parents=True)
         dests = _stage_dests(stage_run_dir, validated)
         assert dests.artifacts_dir is not None
         dests.artifacts_dir.mkdir(parents=True)
@@ -334,7 +335,7 @@ def execute_run(
                 llm=validated.resolved.llm,
                 usage_log=stage_run_dir / "usage.jsonl",
                 prompt_library=prompts_dir if prompts_dir.is_dir() else None,
-                workdir=stage_run_dir / "work",
+                workdir=workdir,
                 timeout_s=entry.timeout_s,
                 no_fail=config.run.no_fail,
             ),
@@ -349,6 +350,7 @@ def execute_run(
             validated.manifest.exec,
             input_file,
             output_file,
+            workdir=workdir,
             stdout_log=stage_run_dir / "stdout.log",
             stderr_log=stage_run_dir / "stderr.log",
             timeout_s=entry.timeout_s,

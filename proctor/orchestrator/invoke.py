@@ -17,8 +17,10 @@ import shutil
 import signal
 import subprocess
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 @dataclass(frozen=True)
@@ -45,6 +47,7 @@ def invoke_stage(
     input_file: Path,
     output_file: Path,
     *,
+    workdir: Path,
     stdout_log: Path,
     stderr_log: Path,
     timeout_s: int | None = None,
@@ -57,8 +60,25 @@ def invoke_stage(
         # The child can budget its work against the same clock, including launcher time.
         env["PROCTOR_STAGE_DEADLINE_MONOTONIC"] = str(started + timeout_s)
 
-    with stdout_log.open("ab") as out, stderr_log.open("ab") as err:
+    with (
+        ExitStack() as resources,
+        stdout_log.open("ab") as out,
+        stderr_log.open("ab") as err,
+    ):
         try:
+            bin_dir = str(Path(__file__).with_name("bin").resolve())
+            path = [
+                directory
+                for directory in os.get_exec_path(env)
+                if os.path.realpath(directory) != bin_dir
+            ]
+            if opencode := shutil.which("opencode", path=os.pathsep.join(path)):
+                env["PROCTOR_OPENCODE_WORKDIR"] = resources.enter_context(
+                    TemporaryDirectory(prefix="opencode-", dir=workdir)
+                )
+                env["PROCTOR_OPENCODE_EXECUTABLE"] = os.path.abspath(opencode)
+                env["PATH"] = os.pathsep.join([bin_dir, *path])
+
             process = subprocess.Popen(
                 command,
                 cwd=stage_dir,
@@ -76,8 +96,8 @@ def invoke_stage(
             )
         try:
             process.wait(timeout=timeout_s)
-        except subprocess.TimeoutExpired:
-            timed_out = True
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as exc:
+            timed_out = isinstance(exc, subprocess.TimeoutExpired)
             try:
                 os.killpg(process.pid, signal.SIGTERM)
                 process.wait(timeout=10)
@@ -87,6 +107,8 @@ def invoke_stage(
                 except (ProcessLookupError, PermissionError):
                     pass
                 process.wait()
+            if not timed_out:
+                raise
 
     returncode = process.returncode
     return InvocationResult(

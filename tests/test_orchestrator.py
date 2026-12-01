@@ -358,6 +358,7 @@ def test_stage_receives_the_launcher_deadline(tmp_path: Path) -> None:
         ),
         tmp_path / "stage_input.json",
         tmp_path / "stage_output.json",
+        workdir=tmp_path,
         stdout_log=stdout,
         stderr_log=tmp_path / "stderr.log",
         timeout_s=timeout_s,
