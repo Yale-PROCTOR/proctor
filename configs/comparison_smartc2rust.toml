@@ -1,0 +1,95 @@
+[run]
+provides = ["c_project"]
+
+[bench.layout]
+c_project = "."
+
+[testing]
+after_each_stage = false
+
+[llm]
+provider = "openai"
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+model = "openai/gpt-6-luna"
+
+[llm.extra]
+reasoning_effort = "medium"
+
+[pipeline]
+order = [
+  "c2rust",
+  "crat",
+  "test_setup",
+  "abstraction_recovery",
+  "discipline_repair",
+  "crat_repair",
+]
+
+[stages.c2rust]
+uses = "stages/c2rust-adapter"
+timeout_s = 86400
+
+[stages.c2rust.config]
+repair_model = "openrouter/openai/gpt-6.1-sol"
+
+[stages.crat]
+uses = "stages/crat-adapter"
+timeout_s = 86400
+
+[stages.crat.config]
+passes = [
+  "expand",
+  "extern",
+  "preprocess",
+  "enum",
+  "simpl",
+  "unsafe",
+  "unexpand",
+  "split",
+  "bin",
+]
+
+[stages.test_setup]
+uses = "stages/test-setup"
+timeout_s = 600
+
+[stages.test_setup.config]
+strategy = "cando2"
+vectors = "test_vectors"
+
+[stages.abstraction_recovery]
+uses = "stages/abstraction-recovery"
+timeout_s = 10800
+
+[stages.abstraction_recovery.config]
+abstractions = ["containers", "enums", "result", "generics"]
+backend = "opencode"
+model = "openrouter/openai/gpt-6.1-sol"
+identify_timeout_s = 1800
+max_candidates = 1
+max_repair_iterations = 3
+on_give_up = "skip"
+
+[stages.discipline_repair]
+uses = "stages/discipline-repair"
+timeout_s = 10800
+
+[stages.discipline_repair.config]
+agent = "opencode"
+model = "openrouter/openai/gpt-6.1-sol"
+max_attempts_per_target = 3
+axm_vector_timeout_s = 300.0
+
+[stages.crat_repair]
+uses = "stages/crat-repair"
+timeout_s = 86400
+
+[stages.crat_repair.config]
+skip_andersen_for_large_projects = true
+agent = "opencode"
+model = "openrouter/openai/gpt-6.1-sol"
+max_repair_attempts = 3
+crat_timeout_s = 3600
+build_timeout_s = 600
+agent_timeout_s = 3600

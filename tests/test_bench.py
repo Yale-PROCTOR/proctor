@@ -2,12 +2,14 @@
 isolation — all via the fake stage."""
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from proctor.config.load import ConfigError
+from proctor.config.load import ConfigError, load_config
 from proctor.config.model import PipelineConfig
+from proctor.contracts.stage_io import StageInput, StageOutput
 from proctor.orchestrator.bench import (
     BenchSettings,
     discover_cases,
@@ -63,6 +65,58 @@ def test_bench_runs_all_cases(tmp_path: Path) -> None:
     case_dir = result.bench_dir / "s__c1"
     assert (case_dir / "run.json").is_file()
     assert (case_dir / "stages" / "00-a" / "stage_output.json").is_file()
+
+
+def test_comparison_setup_uses_each_cases_recorded_vectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = Path(__file__).parents[1]
+    raw = load_config([root / "configs" / "comparison_smartc2rust.toml"])
+    assert raw["run"]["provides"] == ["c_project"]
+    assert raw["pipeline"]["order"][:3] == ["c2rust", "crat", "test_setup"]
+
+    # Run the real adapter and capture the config it sends to testinfra-stage.
+    raw["pipeline"]["order"] = ["test_setup"]
+    raw["run"]["provides"].append("rust_project")
+    raw["run"]["output_dir"] = str(tmp_path / "runs")
+    config = PipelineConfig.from_dict(raw)
+    uv = tmp_path / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        f'[ "$1 $2 $3 $4" = "run --directory {root}/stages/test-infrastructure testinfra-stage" ] || exit 2\n'
+        f'shift 4\nexec python3 "{FAKE / "main.py"}" "$@"\n'
+    )
+    uv.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    corpus = tmp_path / "corpus"
+    for name in ("first", "second", "empty", "missing"):
+        (corpus / name / "c2rust").mkdir(parents=True)
+        if name != "missing":
+            vectors = corpus / name / "test_vectors" / "suite"
+            vectors.mkdir(parents=True)
+            if name != "empty":
+                (vectors / f"{name}.json").write_text("{}")
+
+    result = run_bench(config, root, corpus, name="comparison", jobs=2)
+    runs = {outcome.case.name: outcome.run for outcome in result.outcomes}
+    for name in ("first", "second"):
+        run = runs[name]
+        assert isinstance(run, RunResult) and run.ok
+        stage = run.run_dir / "stages/00-test_setup"
+        envelope = StageInput.read(stage / "stage_input.json")
+        assert envelope.config == config.stages["test_setup"].config
+        recorded = run.run_dir / "inputs/c/test_vectors"
+        assert StageOutput.read(stage / "stage_output.json").config_used == {
+            "command": "setup",
+            "strategy": "cando2",
+            "vectors": str(recorded),
+        }
+        assert (recorded / "suite" / f"{name}.json").is_file()
+    for name in ("empty", "missing"):
+        run = runs[name]
+        assert isinstance(run, RunResult) and not run.ok
+        assert "test_vectors" in str(run.stages[0].error)
+    assert config.stages["test_setup"].config["vectors"] == "test_vectors"
 
 
 def test_bench_isolates_failures(tmp_path: Path) -> None:

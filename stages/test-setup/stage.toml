@@ -1,0 +1,12 @@
+id = "test_setup"
+version = "0.1.0"
+description = "Install the C project's supplied test vectors in the translated Rust project."
+exec = ["python3", "main.py"]
+warmup = ["uv", "sync", "--project", "../test-infrastructure"]
+
+[requires]
+c_project = "required"
+rust_project = "required"
+
+[produces]
+rust_project = true
