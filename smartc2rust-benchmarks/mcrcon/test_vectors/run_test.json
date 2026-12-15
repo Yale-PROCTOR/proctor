@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "-v"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "mcrcon",
+    "is_regex": true
+  }
+}

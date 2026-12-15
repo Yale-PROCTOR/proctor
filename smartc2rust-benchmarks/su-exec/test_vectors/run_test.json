@@ -1,0 +1,9 @@
+{
+  "argv": [],
+  "stdin": "",
+  "rc": 1,
+  "stdout": {
+    "pattern": "Usage: .* user-spec command \\[args\\]",
+    "is_regex": true
+  }
+}

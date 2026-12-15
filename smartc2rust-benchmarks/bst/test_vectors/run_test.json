@@ -1,0 +1,9 @@
+{
+  "argv": [],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Inorder traversal of the given tree",
+    "is_regex": true
+  }
+}

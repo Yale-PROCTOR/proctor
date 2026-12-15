@@ -1,0 +1,9 @@
+{
+  "argv": [],
+  "stdin": "",
+  "rc": 1,
+  "stderr": {
+    "pattern": "Error while opening the file",
+    "is_regex": true
+  }
+}

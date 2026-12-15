@@ -1,0 +1,9 @@
+{
+  "argv": [],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Preorder traversal after deletion of 10",
+    "is_regex": true
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "argv": [],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "const uint8_t vectors_sip64\\[64\\]\\[8\\]",
+    "is_regex": true
+  }
+}

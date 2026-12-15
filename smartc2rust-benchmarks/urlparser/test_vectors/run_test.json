@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "CHECK_PROTOCOL:ssh"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "PROTOCOL_VALID ssh: 1",
+    "is_regex": true
+  }
+}

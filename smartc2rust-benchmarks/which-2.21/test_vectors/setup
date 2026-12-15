@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+cd "$DEFAULT_RUN_DIR"
+cp -R "$TEST_RESOURCES"/. .
+test -x "${CANDO_CANDIDATE_BIN:?missing candidate binary}"
+for i in $(seq 1 20); do
+    ln -s "$CANDO_CANDIDATE_BIN" "which_t$i"
+done
+export PATH=/usr/bin:/bin
+
+status=0
+bash run_test.sh || status=$?
+for i in $(seq 1 20); do
+    if [ ! -f "flow_results/test${i}_success.log" ] || [ -e "flow_results/test${i}_fail.log" ]; then
+        echo "Test $i failed or did not complete" >&2
+        head -c 2000 "flow_results/test${i}_fail.log" >&2 2>/dev/null || true
+        status=1
+    fi
+done
+[ "$status" -eq 0 ] || exit "$status"
+printf '%s\n' "$DEFAULT_RUN_DIR" > "$WORKING_DIR_FILE"

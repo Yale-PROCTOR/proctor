@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "1"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Testing test_buffer_new\\(\\)",
+    "is_regex": true
+  }
+}

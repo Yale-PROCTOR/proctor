@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "-h"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stderr": {
+    "pattern": "Usage: zopfli",
+    "is_regex": true
+  }
+}

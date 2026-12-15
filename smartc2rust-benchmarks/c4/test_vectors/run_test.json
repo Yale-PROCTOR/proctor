@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "hello.c"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "hello, world\\nexit\\(0\\) cycle = [0-9]+",
+    "is_regex": true
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "1"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Parse status: OK",
+    "is_regex": true
+  }
+}

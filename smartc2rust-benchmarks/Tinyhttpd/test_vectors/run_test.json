@@ -1,0 +1,11 @@
+{
+  "argv": [],
+  "stdin": "",
+  "rc": 1,
+  "stderr": {
+    "pattern": "bind: Address already in use\n"
+  },
+  "env": {
+    "LD_PRELOAD": "./busy_port.so"
+  }
+}

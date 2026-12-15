@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+cd "$DEFAULT_RUN_DIR"
+cp -R "$TEST_RESOURCES"/. .
+test -x "${CANDO_CANDIDATE_BIN:?missing candidate binary}"
+for i in $(seq 1 3); do
+    ln -s "$CANDO_CANDIDATE_BIN" "test_httpd_t$i"
+done
+cc -include stdlib.h simpleclient.c -o test_client_t3
+
+status=0
+bash run_test.sh || status=$?
+for i in $(seq 1 3); do
+    if [ ! -f "flow_results/test${i}_success.log" ] || [ -e "flow_results/test${i}_fail.log" ]; then
+        echo "Test $i failed or did not complete" >&2
+        head -c 2000 "flow_results/test${i}_fail.log" >&2 2>/dev/null || true
+        status=1
+    fi
+done
+[ "$status" -eq 0 ] || exit "$status"
+# Cando2 also invokes the server directly. Test its bind error without
+# leaving a background listener running after the suite.
+cc -shared -fPIC busy_port.c -o busy_port.so
+printf '%s\n' "$DEFAULT_RUN_DIR" > "$WORKING_DIR_FILE"

@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "--version"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "GNU which v2\\.21",
+    "is_regex": true
+  }
+}

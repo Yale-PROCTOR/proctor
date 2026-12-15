@@ -1,0 +1,11 @@
+{
+  "argv": [
+    "create_and_length"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Create a string and obtain the length: PASSED",
+    "is_regex": true
+  }
+}

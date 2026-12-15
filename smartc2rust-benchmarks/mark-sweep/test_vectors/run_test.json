@@ -1,0 +1,14 @@
+{
+  "argv": [
+    "1"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Performance Test\\.",
+    "is_regex": true
+  },
+  "env": {
+    "LD_PRELOAD": "./output_pipe.so"
+  }
+}
