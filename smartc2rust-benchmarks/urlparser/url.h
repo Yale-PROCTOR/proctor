@@ -168,6 +168,7 @@ strdup (const char *str) {
 static char *
 strff (char *ptr, int n) {
   int y = 0;
+  if (n > (int) strlen(ptr)) n = (int) strlen(ptr);
   for (int i = 0; i < n; ++i) {
     y = *ptr++;
   }
@@ -179,7 +180,7 @@ static char *
 strrwd (char *ptr, int n) {
   int y = 0;
   for (int i = 0; i < n; ++i) {
-    y = *ptr--;
+    y = *ptr;
   }
 
   return strdup(ptr);
@@ -188,7 +189,7 @@ strrwd (char *ptr, int n) {
 static char *
 get_part (char *url, const char *format, int l) {
   bool has = false;
-  char *tmp = malloc(sizeof(char));
+  char *tmp = calloc(strlen(url) + 1, 1);
   char *tmp_url = strdup(url);
   char *fmt_url = strdup(url);
   char *ret = malloc(sizeof(char));
@@ -197,7 +198,6 @@ get_part (char *url, const char *format, int l) {
     return NULL;
 
   strcpy(tmp, "");
-  strcpy(fmt_url, "");
 
   // move pointer exactly the amount
   // of characters in the `prototcol` char
@@ -262,7 +262,7 @@ url_parse (char *url) {
   char *tmp_hostname = strdup(hostname);
   data->hostname = hostname;
 
-  char *host = malloc(strlen(tmp_hostname) * sizeof(char));
+  char *host = malloc(strlen(tmp_hostname) + 1);
   sscanf(tmp_hostname, "%[^:]", host);
   if (!host) return NULL;
   int host_len = (int) strlen(host);
@@ -274,14 +274,14 @@ url_parse (char *url) {
               ? get_part(tmp_url, ":%s", protocol_len + auth_len + hostname_len)
               : get_part(tmp_url, "/%s", protocol_len + auth_len + hostname_len);
 
-  char *path = malloc(strlen(tmp_path) * sizeof(char));
+  char *path = malloc(strlen(tmp_path) + 2);
   if (!path) return NULL;
   char *fmt = (is_ssh)? "%s" : "/%s";
   sprintf(path, fmt, tmp_path);
   data->path = path;
   free(tmp_path);
 
-  char *pathname = malloc(sizeof(char));
+  char *pathname = calloc(strlen(url) + 1, 1);
   if (!pathname) return NULL;
   strcat(pathname, "");
   tmp_path = strdup(path);
@@ -289,7 +289,7 @@ url_parse (char *url) {
   int pathname_len = strlen(pathname);
   data->pathname = pathname;
 
-  char *search = malloc(sizeof(search));
+  char *search = calloc(strlen(url) + 1, 1);
   if (!search) return NULL;
   tmp_path = strff(tmp_path, pathname_len);
   strcat(search, "");
@@ -298,12 +298,12 @@ url_parse (char *url) {
   int search_len = strlen(search);
   free(tmp_path);
 
-  char *query = malloc(sizeof(char));
+  char *query = calloc(strlen(url) + 1, 1);
   if (!query) return NULL;
   sscanf(search, "?%s", query);
   data->query = query;
 
-  char *hash = malloc(sizeof(char));
+  char *hash = calloc(strlen(url) + 1, 1);
   if (!hash) return NULL;
   tmp_path = strff(path, pathname_len + search_len);
   strcat(hash, "");
@@ -311,7 +311,7 @@ url_parse (char *url) {
   data->hash = hash;
   free(tmp_path);
 
-  char *port = malloc(sizeof(char));
+  char *port = calloc(strlen(url) + 1, 1);
   if (!port) return NULL;
 
   tmp_hostname = strff(hostname, host_len + 1); // +1 for ':' char
@@ -390,7 +390,7 @@ url_get_hostname (char *url) {
 
 char *
 url_get_host (char *url) {
-  char *host = malloc(sizeof(char));
+  char *host = calloc(strlen(url) + 1, 1);
   char *hostname = url_get_hostname(url);
 
   if (!host || !hostname) return NULL;
@@ -405,7 +405,7 @@ url_get_host (char *url) {
 char *
 url_get_pathname (char *url) {
   char *path = url_get_path(url);
-  char *pathname = malloc(sizeof(char));
+  char *pathname = calloc(strlen(url) + 1, 1);
 
   if (!path || !pathname) return NULL;
 
@@ -440,7 +440,7 @@ url_get_path (char *url) {
               : get_part(url, "/%s", l);
 
   char *fmt = (is_ssh)? "%s" : "/%s";
-  char *path = malloc(strlen(tmp_path) * sizeof(char));
+  char *path = malloc(strlen(tmp_path) + 2);
   sprintf(path, fmt, tmp_path);
 
   if (auth) free(auth);
@@ -456,7 +456,7 @@ char *
 url_get_search (char *url) {
   char *path = url_get_path(url);
   char *pathname = url_get_pathname(url);
-  char *search = malloc(sizeof(char));
+  char *search = calloc(strlen(url) + 1, 1);
 
   if (!path || !search) return NULL;
 
@@ -475,7 +475,7 @@ url_get_search (char *url) {
 char *
 url_get_query (char *url) {
   char *search = url_get_search(url);
-  char *query = malloc(sizeof(char));
+  char *query = calloc(strlen(url) + 1, 1);
   if (!search) return NULL;
   sscanf(search, "?%s", query);
   free(search);
@@ -484,7 +484,7 @@ url_get_query (char *url) {
 
 char *
 url_get_hash (char *url) {
-  char *hash = malloc(sizeof(char));
+  char *hash = calloc(strlen(url) + 1, 1);
   if (!hash) return NULL;
 
   char *path = url_get_path(url);
@@ -511,7 +511,7 @@ url_get_hash (char *url) {
 
 char *
 url_get_port (char *url) {
-  char *port = malloc(sizeof(char));
+  char *port = calloc(strlen(url) + 1, 1);
   char *hostname = url_get_hostname(url);
   char *host = url_get_host(url);
   if (!port || !hostname) return NULL;
