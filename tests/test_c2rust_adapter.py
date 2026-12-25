@@ -31,6 +31,52 @@ def _load_adapter() -> ModuleType:
 ADAPTER = _load_adapter()
 
 
+def test_transpiler_uses_only_the_submodule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(ADAPTER, "__file__", str(tmp_path / "c2rust-adapter/main.py"))
+    cache = tmp_path / "cache"
+    cached = cache / "c2rust/bin/c2rust-transpile"
+    cached.parent.mkdir(parents=True)
+    cached.touch(mode=0o755)
+    monkeypatch.setenv("PROCTOR_CACHE_DIR", str(cache))
+    monkeypatch.setenv("PATH", str(cached.parent))
+
+    submodule = tmp_path / "c2rust"
+    submodule.mkdir()
+    (submodule / "Cargo.toml").touch()
+    binary = submodule / "target/release/c2rust-transpile"
+
+    def build(command: list[str], log_file: Path, *, cwd: Path) -> None:
+        assert cwd == submodule
+        assert command[:2] == ["cargo", "build"]
+        assert command[command.index("--bin") + 1] == "c2rust-transpile"
+        assert "--release" in command
+        assert cwd / command[command.index("--target-dir") + 1] == submodule / "target"
+        binary.parent.mkdir(parents=True)
+        binary.touch(mode=0o755)
+
+    monkeypatch.setattr(ADAPTER, "run_logged", build)
+    assert ADAPTER.build_only() == 0
+    assert str(binary) in capsys.readouterr().out
+
+    monkeypatch.setenv("PATH", "")
+    assert ADAPTER.resolve_transpiler(tmp_path / "c2rust.log") == binary
+
+
+def test_transpiler_requires_initialized_submodule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ADAPTER, "__file__", str(tmp_path / "c2rust-adapter/main.py"))
+    (tmp_path / "c2rust").mkdir()
+    (tmp_path / "c2rust-transpile").touch(mode=0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(
+        ADAPTER.StageFailure, match="git submodule update --init stages/c2rust"
+    ):
+        ADAPTER.resolve_transpiler(tmp_path / "c2rust.log")
+
+
 def _write_project(root: Path) -> None:
     root.mkdir(parents=True)
     (root / "CMakeLists.txt").write_text(
@@ -291,7 +337,7 @@ def translation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeTranslat
     monkeypatch.setattr(ADAPTER.subprocess, "run", case.run)
     monkeypatch.setattr(ADAPTER, "pick_generator", lambda: "Ninja")
     monkeypatch.setattr(
-        ADAPTER, "resolve_transpiler", lambda log: (Path("c2rust-transpile"), {})
+        ADAPTER, "resolve_transpiler", lambda log: Path("c2rust-transpile")
     )
     monkeypatch.setattr(
         ADAPTER,

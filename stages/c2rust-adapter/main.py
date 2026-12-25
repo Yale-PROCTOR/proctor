@@ -6,11 +6,6 @@ Ports the single-configuration path of the legacy scripts/translate.py:
 cmake file-api configure → API-function discovery (libclang over the
 project headers) → c2rust-transpile → Cargo project fix-ups →
 crat's config.toml. The adapter handles one configuration per invocation.
-
-Transpiler resolution order:
-  1. `c2rust-transpile` on PATH
-  2. prebuilt under $PROCTOR_CACHE_DIR/c2rust/{bin,lib} (see tests/e2e/README.md)
-  3. built from the stages/c2rust submodule (needs clang/LLVM dev libs)
 """
 
 from __future__ import annotations
@@ -74,41 +69,31 @@ def command_failure(
     )
 
 
-def resolve_transpiler(log_file: Path) -> tuple[Path, dict[str, str]]:
-    """Locate or build c2rust-transpile; returns (binary, env)."""
-    env = os.environ.copy()
-
-    on_path = shutil.which("c2rust-transpile")
-    if on_path:
-        return Path(on_path), env
-
-    cached = _cache_dir() / "c2rust" / "bin" / "c2rust-transpile"
-    if cached.is_file():
-        lib_dir = _cache_dir() / "c2rust" / "lib"
-        if lib_dir.is_dir():
-            existing = env.get("LD_LIBRARY_PATH", "")
-            env["LD_LIBRARY_PATH"] = (
-                f"{lib_dir}:{existing}" if existing else str(lib_dir)
-            )
-        return cached, env
-
-    submodule = (Path(__file__).resolve().parent / "../c2rust").resolve()
-    if not submodule.is_dir():
+def resolve_transpiler(log_file: Path) -> Path:
+    submodule = Path(__file__).resolve().parents[1] / "c2rust"
+    if not (submodule / "Cargo.toml").is_file():
         raise StageFailure(
-            "c2rust-transpile not found on PATH, not in "
-            f"{cached.parent}, and no submodule at {submodule} "
+            f"C2Rust submodule missing or uninitialized at {submodule} "
             "(run: git submodule update --init stages/c2rust)"
         )
     binary = submodule / "target" / "release" / "c2rust-transpile"
     if not binary.is_file():
         run_logged(
-            ["cargo", "build", "--release", "--bin", "c2rust-transpile"],
+            [
+                "cargo",
+                "build",
+                "--release",
+                "--bin",
+                "c2rust-transpile",
+                "--target-dir",
+                "target",
+            ],
             log_file,
             cwd=submodule,
         )
     if not binary.is_file():
         raise StageFailure(f"c2rust build produced no binary at {binary}")
-    return binary, env
+    return binary
 
 
 def find_c_root(c_project: Path) -> Path:
@@ -899,13 +884,12 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
 
     # 4. transpile
     started = time.monotonic()
-    transpiler, env = resolve_transpiler(log_file)
+    transpiler = resolve_transpiler(log_file)
     rust_dir = work / "rust" / target_name
     rust_dir.mkdir(parents=True)
     run_logged(
         [str(transpiler), "-o", str(rust_dir), "-e", str(commands_file)],
         log_file,
-        env=env,
     )
     timings["transpile_s"] = round(time.monotonic() - started, 2)
 
@@ -983,7 +967,7 @@ def build_only() -> int:
     cache = _cache_dir()
     cache.mkdir(parents=True, exist_ok=True)
     try:
-        transpiler, _ = resolve_transpiler(cache / "c2rust-build.log")
+        transpiler = resolve_transpiler(cache / "c2rust-build.log")
     except StageFailure as exc:
         print(f"c2rust warmup failed: {exc}", file=sys.stderr)
         return 1
