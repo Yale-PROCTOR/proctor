@@ -511,6 +511,23 @@ def read_targets(build_dir: Path) -> list[Artifact]:
     return artifacts
 
 
+def executable_modules(
+    targets: list[Artifact], sources: set[Path]
+) -> dict[str, list[str]]:
+    executables = [t for t in targets if t.artifact_type == "EXECUTABLE"]
+    if len(executables) < 2:
+        return {}
+
+    # C2Rust roots its modules at src/ under the common input directory.
+    root = Path(os.path.commonpath([path.parent for path in sources]))
+
+    def module(path: Path) -> str:
+        parts = path.relative_to(root).with_suffix("").parts
+        return "::".join(["src", *(re.sub(r"\W", "_", part) for part in parts)])
+
+    return {t.name: [module(path) for path in t.sources] for t in executables}
+
+
 def exposed_functions(
     compile_commands: list[dict[str, Any]], source_dir: Path
 ) -> list[str]:
@@ -901,7 +918,14 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
 
     config_lines = [f"c_exposed_fns = {json.dumps(exposed)}"]
     if bin_name:
-        config_lines += ["", "[bin]", f'name = "{bin_name}"']
+        config_lines += ["", "[bin]", f"name = {json.dumps(bin_name)}"]
+        modules = executable_modules(targets, wanted)
+        if modules:
+            config_lines += ["", "[bin.targets]"]
+            config_lines.extend(
+                f"{json.dumps(name)} = {json.dumps(paths)}"
+                for name, paths in modules.items()
+            )
     (rust_dir / "config.toml").write_text(
         "\n".join(config_lines) + "\n", encoding="utf-8"
     )

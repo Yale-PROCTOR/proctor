@@ -125,6 +125,14 @@ class FakeTools:
                 targets.append(
                     {"kind": ["bin"], "name": "app", "src_path": str(cwd / "main.rs")}
                 )
+            if (cwd / "helper.rs").exists():
+                targets.append(
+                    {
+                        "kind": ["bin"],
+                        "name": "helper",
+                        "src_path": str(cwd / "helper.rs"),
+                    }
+                )
             return STAGE.CommandResult(
                 0,
                 stdout=json.dumps(
@@ -460,6 +468,27 @@ def test_executable_manifest_uses_generated_binary(envelope, tools):
     assert manifest["target_name"] == "app"
     assert manifest["api_functions"] == []
     assert tools.commands[-1][0] == ["cargo", "build", "--quiet", "--bin", "app"]
+
+
+@pytest.mark.parametrize("with_helper", [True, False])
+def test_all_declared_binaries_are_required_and_built(envelope, tools, with_helper):
+    project = envelope.inputs.rust_project
+    (project / "config.toml").write_text(
+        '[bin]\nname = "app"\n[bin.targets]\nhelper = ["src::helper"]\napp = ["src::app"]\n'
+    )
+    (project / "main.rs").write_text("fn main() {}\n")
+    if with_helper:
+        (project / "helper.rs").write_text("fn main() {}\n")
+    output = STAGE.run_stage(envelope)
+    if not with_helper:
+        assert output.status == "failure"
+        assert "missing its declared binary helper" in output.error
+        return
+    assert output.status == "success", output.error
+    manifest = tomllib.loads((output.outputs.rust_project / "proctor.toml").read_text())
+    assert manifest["target_name"] == "app"
+    assert manifest["additional_executables"] == ["helper"]
+    assert tools.commands[-1][0][-4:] == ["--bin", "app", "--bin", "helper"]
 
 
 def test_feature_gated_binary_must_actually_build(envelope, tools):

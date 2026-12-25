@@ -246,10 +246,14 @@ def emit_proctor_toml(project: Path) -> dict:
 
     lines = [
         f'target_kind = "{kind}"',
-        f'target_name = "{name}"',
+        f"target_name = {json.dumps(name)}",
         f"api_functions = {json.dumps(api)}",
         "wrappers = []",
     ]
+    if kind == "executable":
+        additional = [n for n in bin_table.get("targets", {}) if n != name]
+        if additional:
+            lines.append(f"additional_executables = {json.dumps(additional)}")
     (project / "proctor.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
     return {"target_kind": kind, "target_name": name, "api_functions": len(api)}
 

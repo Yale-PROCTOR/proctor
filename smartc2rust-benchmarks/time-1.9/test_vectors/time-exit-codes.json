@@ -1,0 +1,7 @@
+{
+  "binary": "time-aux",
+  "argv": ["-e", "7"],
+  "rc": 7,
+  "stdout": {"pattern": ""},
+  "stderr": {"pattern": ""}
+}

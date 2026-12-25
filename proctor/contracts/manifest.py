@@ -38,6 +38,7 @@ class ProjectManifest:
     target_name: str
     api_functions: tuple[str, ...] = ()
     wrappers: tuple[WrapperEntry, ...] = ()
+    additional_executables: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.target_kind not in _TARGET_KINDS:
@@ -48,6 +49,18 @@ class ProjectManifest:
             raise ManifestError("target_name must be non-empty")
         if self.target_kind == "executable" and self.api_functions:
             raise ManifestError("api_functions must be empty for executable targets")
+        if self.additional_executables:
+            if self.target_kind != "executable":
+                raise ManifestError(
+                    "additional_executables requires an executable target"
+                )
+            names = (self.target_name, *self.additional_executables)
+            if any(
+                not name or Path(name).name != name or name == ".." for name in names
+            ):
+                raise ManifestError("executable names must be non-empty file names")
+            if len(set(names)) != len(names):
+                raise ManifestError("executable names must be unique")
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ProjectManifest:
@@ -65,6 +78,12 @@ class ProjectManifest:
             isinstance(name, str) for name in api_functions_raw
         ):
             raise ManifestError("api_functions must be an array of strings")
+
+        additional = data.get("additional_executables", [])
+        if not isinstance(additional, list) or not all(
+            isinstance(name, str) for name in additional
+        ):
+            raise ManifestError("additional_executables must be an array of strings")
 
         wrappers_raw = data.get("wrappers", [])
         if not isinstance(wrappers_raw, list):
@@ -89,10 +108,11 @@ class ProjectManifest:
             target_name=target_name,
             api_functions=tuple(api_functions_raw),
             wrappers=tuple(wrappers),
+            additional_executables=tuple(additional),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "target_kind": self.target_kind,
             "target_name": self.target_name,
             "api_functions": list(self.api_functions),
@@ -101,6 +121,9 @@ class ProjectManifest:
                 for entry in self.wrappers
             ],
         }
+        if self.additional_executables:
+            data["additional_executables"] = list(self.additional_executables)
+        return data
 
     @classmethod
     def load(cls, path: Path) -> ProjectManifest:

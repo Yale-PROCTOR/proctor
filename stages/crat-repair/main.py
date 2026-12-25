@@ -22,7 +22,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Any
 
-from proctor.contracts import StageInput, StageOutput
+from proctor.contracts import ProjectManifest, StageInput, StageOutput
 from proctor.contracts.stage_io import (
     ModelInfo,
     OutputDestinations,
@@ -686,7 +686,7 @@ def run_agent(
 
 def write_manifest(
     project: Path, project_config: dict[str, Any], metadata: dict[str, Any]
-) -> None:
+) -> tuple[str, ...]:
     manifest = project / "Cargo.toml"
     package = next(
         (
@@ -698,33 +698,37 @@ def write_manifest(
     )
     if package is None:
         raise StageFailure("Cargo metadata does not describe the transformed project")
-    binary_name = project_config.get("bin", {}).get("name")
+    bin_table = project_config.get("bin", {})
+    binary_name = bin_table.get("name")
     if binary_name:
-        targets = [
-            t
-            for t in package["targets"]
-            if "bin" in t["kind"] and t["name"] == binary_name
-        ]
-    else:
-        targets = [
-            t
-            for t in package["targets"]
-            if any(
-                k in {"lib", "rlib", "staticlib", "cdylib", "dylib"} for k in t["kind"]
-            )
-        ]
-    if not targets or not Path(targets[0]["src_path"]).is_file():
-        raise StageFailure(
-            f"final project is missing its declared {'binary ' + binary_name if binary_name else 'library'} target"
-        )
-    api = [] if binary_name else project_config.get("c_exposed_fns", [])
-    lines = [
-        f'target_kind = "{"executable" if binary_name else "library"}"',
-        f"target_name = {json.dumps(targets[0]['name'])}",
-        f"api_functions = {json.dumps(api)}",
-        "wrappers = []",
+        additional = tuple(n for n in bin_table.get("targets", {}) if n != binary_name)
+        names = (binary_name, *additional)
+        binaries = {t["name"]: t for t in package["targets"] if "bin" in t["kind"]}
+        for name in names:
+            if name not in binaries or not Path(binaries[name]["src_path"]).is_file():
+                raise StageFailure(
+                    f"final project is missing its declared binary {name} target"
+                )
+        ProjectManifest(
+            target_kind="executable",
+            target_name=binary_name,
+            additional_executables=additional,
+        ).dump(project)
+        return tuple(arg for name in names for arg in ("--bin", name))
+
+    targets = [
+        t
+        for t in package["targets"]
+        if any(k in {"lib", "rlib", "staticlib", "cdylib", "dylib"} for k in t["kind"])
     ]
-    (project / "proctor.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if not targets or not Path(targets[0]["src_path"]).is_file():
+        raise StageFailure("final project is missing its declared library target")
+    ProjectManifest(
+        target_kind="library",
+        target_name=targets[0]["name"],
+        api_functions=tuple(project_config.get("c_exposed_fns", [])),
+    ).dump(project)
+    return ("--lib",)
 
 
 def run_stage(stage_input: StageInput) -> StageOutput:
@@ -931,9 +935,9 @@ def run_stage(stage_input: StageInput) -> StageOutput:
             log=log,
         )
         require_success(metadata, "final Cargo metadata")
-        write_manifest(current, project_config, json.loads(metadata.stdout))
-        binary_name = project_config.get("bin", {}).get("name")
-        target_args = ("--bin", binary_name) if binary_name else ("--lib",)
+        target_args = write_manifest(
+            current, project_config, json.loads(metadata.stdout)
+        )
         require_success(build(current, *target_args), "final declared target build")
         current, validation = validate_final_project(
             current,

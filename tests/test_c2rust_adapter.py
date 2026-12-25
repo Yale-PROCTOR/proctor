@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import tarfile
+import tomllib
 from pathlib import Path
 from types import ModuleType
 from typing import Any, BinaryIO
@@ -298,6 +299,28 @@ def translation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeTranslat
         lambda directory: [ADAPTER.Artifact("example", "EXECUTABLE", [], [])],
     )
     return case
+
+
+def test_multiple_executables_keep_cmake_ownership_of_modules(
+    translation: FakeTranslation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src = Path(translation.envelope["inputs"]["c_project"])
+    shared = src / "common.c"
+    targets = [
+        ADAPTER.Artifact("tool", "EXECUTABLE", [src / "src/main.c", shared], []),
+        ADAPTER.Artifact("helper", "EXECUTABLE", [src / "tests/main.c", shared], []),
+    ]
+    monkeypatch.setattr(ADAPTER, "read_targets", lambda _: targets)
+    translation.envelope["config"].update(target_name="tool", check_build=False)
+    ADAPTER.run_stage(translation.envelope)
+    config = tomllib.loads((translation.output / "config.toml").read_text())
+    assert config["bin"] == {
+        "name": "tool",
+        "targets": {
+            "tool": ["src::src::main", "src::common"],
+            "helper": ["src::tests::main", "src::common"],
+        },
+    }
 
 
 def test_stage_preserves_order_and_escapes_native_link_arguments(

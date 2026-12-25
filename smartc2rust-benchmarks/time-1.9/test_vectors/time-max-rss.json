@@ -1,0 +1,6 @@
+{
+  "argv": ["-f", "%M", "/bin/true"],
+  "rc": 0,
+  "stdout": {"pattern": ""},
+  "stderr": {"pattern": "^[0-9]+\\n$", "is_regex": true}
+}

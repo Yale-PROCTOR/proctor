@@ -34,6 +34,27 @@ def test_executable_round_trips(tmp_path: Path) -> None:
     manifest = ProjectManifest(target_kind="executable", target_name="driver")
     manifest.dump(tmp_path / "proctor.toml")
     assert ProjectManifest.load(tmp_path / "proctor.toml") == manifest
+    assert "additional_executables" not in manifest.to_dict()
+
+
+def test_additional_executables_round_trip(tmp_path: Path) -> None:
+    manifest = ProjectManifest(
+        "executable", "time", additional_executables=("time-aux",)
+    )
+    manifest.dump(tmp_path)
+    assert ProjectManifest.load(tmp_path) == manifest
+
+
+@pytest.mark.parametrize("additional", ["helper", ["app"], ["../helper"], ["a", "a"]])
+def test_invalid_executable_names_refused(additional: object) -> None:
+    with pytest.raises(ManifestError):
+        ProjectManifest.from_dict(
+            {
+                "target_kind": "executable",
+                "target_name": "app",
+                "additional_executables": additional,
+            }
+        )
 
 
 def test_bad_target_kind_refused() -> None:

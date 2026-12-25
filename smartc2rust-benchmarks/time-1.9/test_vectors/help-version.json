@@ -1,0 +1,6 @@
+{
+  "argv": ["--version"],
+  "rc": 0,
+  "stdout": {"pattern": "^time \\(GNU Time\\) 1\\.9\\n", "is_regex": true},
+  "stderr": {"pattern": ""}
+}

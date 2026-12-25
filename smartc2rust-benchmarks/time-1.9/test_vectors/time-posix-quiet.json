@@ -1,0 +1,6 @@
+{
+  "argv": ["-q", "-f", "%x", "/bin/false"],
+  "rc": 1,
+  "stdout": {"pattern": ""},
+  "stderr": {"pattern": "1\n"}
+}

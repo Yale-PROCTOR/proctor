@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+cd "$DEFAULT_RUN_DIR"
+for name in time time-aux; do
+    test -x "$CANDO_CANDIDATE_BIN_DIR/$name"
+    ln -s "$CANDO_CANDIDATE_BIN_DIR/$name" "$name"
+done
+export PATH="$DEFAULT_RUN_DIR:/usr/bin:/bin"
+export test_dir="$TEST_RESOURCES" srcdir="$TEST_RESOURCES" builddir=. VERSION=1.9 LC_ALL=C
+sh "$test_dir/${CANDO_TEST_VECTOR%.json}.sh"
+printf '%s\n' "$DEFAULT_RUN_DIR" > "$WORKING_DIR_FILE"
