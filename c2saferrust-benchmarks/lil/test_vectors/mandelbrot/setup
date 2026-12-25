@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+cd "$DEFAULT_RUN_DIR"
+cp "$TEST_RESOURCES/mandelbrot.lil" .
+# The full 8-pixel scan lines contain non-UTF-8 bytes. Compare the PBM directly.
+printf 'P4\n8 8\n\002\000\017/\377/\017\000' > expected.pbm
+"$CANDO_CANDIDATE_BIN" mandelbrot.lil 8 > actual.pbm
+cmp expected.pbm actual.pbm >&2
+printf '%s\n' "$DEFAULT_RUN_DIR" > "$WORKING_DIR_FILE"

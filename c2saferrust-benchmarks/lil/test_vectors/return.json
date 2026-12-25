@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "return.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "The result of 'uses_return 10' is 100\nThe result of 'does_not_use_return 10' is 100\n100\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

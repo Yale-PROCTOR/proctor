@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "filter.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Functions with small names:\n  func\n  set\n  eval\n  list\n  expr\n  inc\n  dec\n  read\n  if\n  for\n  char\n  trim\n  try\n  exit\n  lmap\n  rand\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

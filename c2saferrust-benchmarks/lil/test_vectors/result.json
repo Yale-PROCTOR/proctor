@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "result.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Bits for 0:\t1\nBits for 1:\t1\nBits for 2:\t2\nBits for 10:\t4\nBits for 30:\t5\nBits for 63:\t6\nBits for 64:\t7\nBits for 100:\t7\nBits for 300:\t9\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

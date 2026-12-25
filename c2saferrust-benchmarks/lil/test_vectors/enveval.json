@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "enveval.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "setting x in the global environment to 300\nx inside enveval before changing is , y is 10 and z is 88\nx inside enveval after changing is 100, y is 44 and z is 123\nx inside do-something is 32, y is 44 and z is 88\nx in the global environment is 300\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

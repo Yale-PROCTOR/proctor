@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "trim.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "The string is '  Hello,  world! '\nAfter trim:   'Hello,  world!'\nAfter ltrim:  'Hello,  world! '\nAfter rtrim:  '  Hello,  world!'\nLet's remove spaces, commas and exclamation marks for all words:\n   Hello world\nAlternative method using \"split\" and \"filter\":\n   Hello world\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

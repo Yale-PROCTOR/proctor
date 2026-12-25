@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "lists.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Initial list: foo bar baz bad\n    item 1: foo\n    item 2: bar\n    item 3: baz\n    item 4: bad\n4 items\nItem at index 2: baz\nAppending Chlorine...\nList after Chlorine: foo bar baz bad Chlorine\n    item 1: foo\n    item 2: bar\n    item 3: baz\n    item 4: bad\n    item 5: Chlorine\n5 items\nAppending Hello, world!...\nList after Hello, world!: foo bar baz bad Chlorine {Hello, world!}\n    item 1: foo\n    item 2: bar\n    item 3: baz\n    item 4: bad\n    item 5: Chlorine\n    item 6: Hello, world!\n6 items\nSubstituting the list\nList after substitution: foo bar baz bad Chlorine Hello, world!\n    item 1: foo\n    item 2: bar\n    item 3: baz\n    item 4: bad\n    item 5: Chlorine\n    item 6: Hello,\n    item 7: world!\n7 items\nMap list to variables\nfoox is 'foo'\nbarx is 'bar'\nbamia is 'baz'\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "fileio.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "world\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "renamefunc.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "pew pew\n7\nKnown functions:\n  Name: add\n    Arguments:   a b\n    Information: Adds two numbers and returns the result\n  Name: pew\n    Arguments:   \n    Information: Prints pew pew\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

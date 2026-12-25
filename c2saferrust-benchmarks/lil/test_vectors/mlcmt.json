@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "mlcmt.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "hello, world\nhello again\nhello, the 3rd\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "topeval.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "x in global is 10 and y is 20\nx inside topeval before modifying it is 10\ny in does-something is 420\nx in calls-something is 33 and y is 420\nnow x in global is 42 and y is 420\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

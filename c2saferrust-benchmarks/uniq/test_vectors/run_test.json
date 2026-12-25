@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "-c"
+  ],
+  "stdin": "a\na\nb\na\n",
+  "rc": 0,
+  "stdout": {
+    "pattern": "      2 a\n      1 b\n      1 a\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

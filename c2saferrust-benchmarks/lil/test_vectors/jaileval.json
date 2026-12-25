@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "jaileval.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "where are you?\nhey dude, here i am\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

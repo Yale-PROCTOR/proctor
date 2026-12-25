@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "funcs.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "This is foo and a is 'hello, world' while b is 'hello to you too'\nThis is bar and a is 'hi again' while b is 'and again'\nI'm moo and i've got these arguments:\n    argument 0 is '!!un!anonymous-function!000000001!nu!!'\n    argument 1 is 'this'\n    argument 2 is 'is'\n    argument 3 is 'a'\n    argument 4 is 'good'\n    argument 5 is 'day'\nSplitting the list items:\n{bad's} day\n{good's} day\n{eh??}\nGetting list items' length:\n9\n10\n4\nUsing an anonymous function with the list:\nThe length of bad's day is 9\nThe length of good's day is 10\nThe length of eh?? is 4\nThe function's code is\n    return \"The length of $a is [length $a]\"\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

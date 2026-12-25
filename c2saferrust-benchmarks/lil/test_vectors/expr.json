@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "expr.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "7 (should be 7)\n7 (should be 7)\n-6 (should be -6)\n-6 (should be -6)\n-6 (should be -6)\n-6 (should be -6)\n0 (should be 0)\n-1 (should be -1)\n1 (should be 1)\n1 (should be 1)\n0 (should be 0)\n0 (should be 0)\n1 (should be 1)\n1 (should be 1)\n (should be )\ndone\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

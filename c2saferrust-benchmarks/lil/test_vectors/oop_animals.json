@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "oop_animals.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Alice (Cat):\tmeow\nOswald (Cat):\tmeow\nMax (Dog):\twoof\nAtlas (Fish):\t(the animal cannot talk)\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

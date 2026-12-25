@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+# The persistence test writes persist.txt in its current directory.
+printf '%s\n' "$DEFAULT_RUN_DIR" > "$WORKING_DIR_FILE"

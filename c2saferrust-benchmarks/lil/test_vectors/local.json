@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "local.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "10 bits needed for 1001\n6 bits needed for 45\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

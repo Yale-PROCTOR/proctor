@@ -1,0 +1,4 @@
+#!/bin/sh
+exec sh "$(dirname "$0")/../resources/run-tests" \
+    big-4gb.sh pid.sh proc-ksyms.sh start-middle.sh tail-c.sh tail-sysfs.sh \
+    tail.pl

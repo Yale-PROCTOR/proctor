@@ -1,0 +1,14 @@
+{
+  "argv": [
+    "mandelbrot.lil",
+    "6"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "P4\n6 6\n\u0002\u0002\u0002\u0002\u0002\u0002"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "upeval.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\nFirst name: Cody\nLast name:  Tokarz\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

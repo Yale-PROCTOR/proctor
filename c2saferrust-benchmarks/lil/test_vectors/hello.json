@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "hello.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Hello, world!\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

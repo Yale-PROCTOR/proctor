@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "catcher.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Catcher test 1\nThis will be printed just fine\nfoo bar\netc\nthis will not be printed\nhowever substitution is still done 6\n{since a list is what is displayed, this will appear in braces}\nCatcher test 2\nWe'll try to parse\nAdding field user\n  Adding attribute '.name' with value 'Kostas Michalopoulos' to the field user\n  Adding attribute '.email' with value 'badsector@runtimelegend.com' to the field user\n  Adding attribute '.www' with value 'none' to the field user\n  Adding attribute '.nick' with value 'Bad Sector' to the field user\n  Adding field groups\n    Adding attribute '.group' with value 'coder' to the field groups\n    Adding attribute '.group' with value 'maintainer' to the field groups\n  Adding attribute '.flags' with value '6' to the field user\nAdding field groups\n  Adding field group\n    Adding attribute '.name' with value 'coder' to the field group\n    Adding attribute '.info' with value 'LIL Coders' to the field group\n    Adding attribute '.cando' with value 'stuff' to the field group\n  Adding field group\n    Adding attribute '.name' with value 'maintainer' to the field group\n    Adding attribute '.info' with value 'LIL Maintainers' to the field group\n    Adding attribute '.cando' with value 'otherstuff' to the field group\nDone\nCatcher test 3\n"
+  },
+  "stderr": {
+    "pattern": "lil: error at 3029: unknown function This will fail\n"
+  }
+}

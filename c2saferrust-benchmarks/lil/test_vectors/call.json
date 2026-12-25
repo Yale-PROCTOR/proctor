@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "call.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "* Evaluating 'print Hello, world!'\nHello, world!\n* Sourcing hello.lil\nHello, world!\n* Evaluating the string returned by 'read hello.lil'\nHello, world!\n* Let's call the function 'foo' with the argument 'tralala'\nThis is function foo and the arg is tralala\n* Let's call the function 'foo' with the argument '3 + 3'\nThis is function foo and the arg is 3 + 3\n* Let's call the function 'bar' with the argument 'tralala'\nThis is function bar and the arg... who cares\n* Let's call the function 'bar' with the argument '3 + 3'\nThis is function bar and the arg... who cares\n* Let's call the function 'print' with the argument 'tralala'\ntralala\n* Let's call the function 'print' with the argument '3 + 3'\n3 + 3\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

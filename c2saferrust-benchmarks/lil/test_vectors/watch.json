@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "watch.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "foo is now `32`\nbar is now `blah`\nmoo and coo are `globalmoo` and ``\nmoo and coo are `globalmoo` and `test`\nmoo and coo are `globalmoo` and `second`\nfoo is now `blah`\nfoo is now `one`\nfoo is now `two`\nfoo is now `three`\nmoo and coo are `globalmoo` and `fromwithin`\nlocal moo is inside1\nlocal moo is inside2 and zoo is whoknows\nmoo and coo are `theglobal` and `fromwithin`\nmoo and coo are `theglobal` and `last-coo-set`\nmoo and coo are `last-moo-set` and `last-coo-set`\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

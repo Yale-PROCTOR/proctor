@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "dollar.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "bar\nRequested the value of foo\nfoo\nCurrent dollar-prefix: 'set '\nNew dollar prefix:     'my-set '\nRequested the value of foo\nfoo\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

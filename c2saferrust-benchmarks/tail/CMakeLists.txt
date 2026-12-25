@@ -1,0 +1,59 @@
+cmake_minimum_required(VERSION 3.10)
+project(tail C)
+
+# C sources from C2SaferRust e8d5c3a.
+add_executable(tail
+    argmatch.c
+    basename-lgpl.c
+    binary-io.c
+    bitrotate.c
+    c-ctype.c
+    c-strcasecmp.c
+    c-strtod.c
+    c32isprint.c
+    cl-strtod.c
+    close-stream.c
+    closeout.c
+    dirname-lgpl.c
+    dtotimespec.c
+    dup-safer.c
+    exitfail.c
+    fclose.c
+    fcntl.c
+    fd-safer.c
+    fflush.c
+    fpurge.c
+    fseeko.c
+    hard-locale.c
+    hash.c
+    ialloc.c
+    iopoll.c
+    isapipe.c
+    localcharset.c
+    mbrtoc32.c
+    mbszero.c
+    nanosleep.c
+    offtostr.c
+    open-safer.c
+    posixver.c
+    progname.c
+    propername-lite.c
+    quotearg.c
+    safe-read.c
+    setlocale_null-unlocked.c
+    setlocale_null.c
+    stat-time.c
+    tail.c
+    timespec.c
+    version-etc-fsf.c
+    version-etc.c
+    version.c
+    xalloc-die.c
+    xbinary-io.c
+    xdectoumax.c
+    xmalloc.c
+    xnanosleep.c
+    xstrtod.c
+    xstrtoumax.c
+)
+target_include_directories(tail PRIVATE compat include)

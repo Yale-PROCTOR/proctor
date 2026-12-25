@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "robot.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "fred is idling\nfred is seeking\nfred is seeking\nfred is idling\nplay sound attack for fred\nfred is attacking\nkill sound attack for fred\nfred is doing nothing\ndestroy fred\nfred is dying\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

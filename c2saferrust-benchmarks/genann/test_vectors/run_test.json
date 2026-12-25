@@ -1,0 +1,12 @@
+{
+  "argv": [],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "ALL TESTS PASSED \\(521556/521556\\)\\n$",
+    "is_regex": true
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

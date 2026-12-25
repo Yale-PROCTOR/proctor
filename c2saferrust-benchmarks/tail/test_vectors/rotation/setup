@@ -1,0 +1,4 @@
+#!/bin/sh
+exec sh "$(dirname "$0")/../resources/run-tests" \
+    inotify-dir-recreate.sh inotify-hash-abuse.sh inotify-hash-abuse2.sh \
+    inotify-only-regular.sh inotify-rotate-resources.sh inotify-rotate.sh

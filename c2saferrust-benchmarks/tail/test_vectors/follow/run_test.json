@@ -1,0 +1,14 @@
+{
+  "argv": [
+    "-c",
+    "+4"
+  ],
+  "stdin": "123456",
+  "rc": 0,
+  "stdout": {
+    "pattern": "456"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

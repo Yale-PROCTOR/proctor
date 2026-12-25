@@ -1,0 +1,59 @@
+cmake_minimum_required(VERSION 3.10)
+project(split C)
+
+# C sources from C2SaferRust e8d5c3a.
+add_executable(split
+    alignalloc.c
+    basename-lgpl.c
+    binary-io.c
+    c-ctype.c
+    c-strcasecmp.c
+    c32isprint.c
+    close-stream.c
+    closeout.c
+    dup-safer-flag.c
+    dup-safer.c
+    exitfail.c
+    fadvise.c
+    fclose.c
+    fcntl.c
+    fd-reopen.c
+    fd-safer-flag.c
+    fd-safer.c
+    fflush.c
+    fpurge.c
+    fseeko.c
+    full-write.c
+    hard-locale.c
+    ialloc.c
+    localcharset.c
+    mbrtoc32.c
+    mbszero.c
+    mkstemp-safer.c
+    open-safer.c
+    progname.c
+    propername-lite.c
+    quotearg.c
+    safe-write.c
+    same-inode.c
+    setlocale_null-unlocked.c
+    setlocale_null.c
+    sig2str.c
+    split.c
+    stdbit.c
+    stdc_leading_zeros.c
+    temp-stream.c
+    tmpdir.c
+    version-etc-fsf.c
+    version-etc.c
+    version.c
+    xalignalloc.c
+    xalloc-die.c
+    xbinary-io.c
+    xdectoimax.c
+    xdectoumax.c
+    xmalloc.c
+    xstrtoimax.c
+    xstrtoumax.c
+)
+target_include_directories(split PRIVATE compat include)

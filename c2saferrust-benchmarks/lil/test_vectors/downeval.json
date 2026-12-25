@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "downeval.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Adding item foo\nAdding item bar\nAdding item baz\nAdding item blah\nAdding item moo\nAdding item boo\nItems: foo bar baz blah moo boo\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

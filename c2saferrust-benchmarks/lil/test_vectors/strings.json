@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "strings.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "String a: This is a string\nString b: This is another string\nString a length: 16\nString b length: 22\nCharacter at length/2 in a: a\nCharacter at length/2 in b: t\nCharacter code at length/2 in a: 97\nCharacter code at length/2 in b: 116\nMiddle of a: 'is a '\nMiddle of b: ' anothe'\nIndex of 'string' in a: 10\nIndex of 'string' in b: 16\nString comparison between a and b yields -78\nString equality between a and b yeilds 0\nString a with 'string' replaced to 'foo': This is a foo\nString b with 'string' replaced to 'foo': This is another foo\nString a splitted:\n    part: 'This'\n    part: 'is'\n    part: 'a'\n    part: 'string'\nString b splitted:\n    part: 'This'\n    part: 'is'\n    part: 'another'\n    part: 'string'\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

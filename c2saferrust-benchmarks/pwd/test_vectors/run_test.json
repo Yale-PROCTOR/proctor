@@ -1,0 +1,14 @@
+{
+  "argv": [
+    "-P"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "^/[^\\n]+\\n$",
+    "is_regex": true
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "argv": [
+    "-n",
+    "-1"
+  ],
+  "stdin": "alpha\nbeta\ngamma\n",
+  "rc": 0,
+  "stdout": {
+    "pattern": "alpha\nbeta\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

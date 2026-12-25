@@ -1,0 +1,31 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/bin:/bin
+unset POSIXLY_CORRECT _POSIX2_VERSION CDPATH QUOTING_STYLE
+test -x "${CANDO_CANDIDATE_BIN:?missing candidate binary}"
+cd "$DEFAULT_RUN_DIR"
+cp -R "$TEST_RESOURCES"/. .
+mkdir -p src
+ln -s "$CANDO_CANDIDATE_BIN" src/split
+
+# GNU tests use fd 9 for diagnostics and 77 for unmet prerequisites.
+export LC_ALL=C SHELL=/bin/bash AWK=awk fail=0
+
+passed=0
+failed=0
+for script in tests/split/*; do
+    status=0
+    timeout 45 bash "$script" src >log 2>&1 9>&2 || status=$?
+    case "$status" in
+        0) passed=$((passed + 1)) ;;
+        77) echo "Skipped $script" >&2 ;;
+        *)
+            echo "$script failed with status $status" >&2
+            head -c 2000 log >&2
+            failed=1
+            ;;
+    esac
+done
+test "$passed" -gt 0
+test "$failed" -eq 0
+printf '%s\n' "$DEFAULT_RUN_DIR" > "$WORKING_DIR_FILE"

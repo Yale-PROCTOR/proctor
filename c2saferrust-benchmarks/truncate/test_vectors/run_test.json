@@ -1,0 +1,15 @@
+{
+  "argv": [
+    "-s",
+    "12",
+    "sample"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": ""
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

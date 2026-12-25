@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "and.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "Got '3'\nGot '0'\nFinal is 0\na is 3\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

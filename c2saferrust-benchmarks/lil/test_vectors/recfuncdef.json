@@ -1,0 +1,13 @@
+{
+  "argv": [
+    "recfuncdef.lil"
+  ],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "1st test failed, as expected\nfoo before redefinition: args= body= return ole \nfoo after redefinition: args=ole body= print $ole \ndone\n"
+  },
+  "stderr": {
+    "pattern": ""
+  }
+}

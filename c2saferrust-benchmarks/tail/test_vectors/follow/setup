@@ -1,0 +1,6 @@
+#!/bin/sh
+exec sh "$(dirname "$0")/../resources/run-tests" \
+    F-headers.sh F-vs-missing.sh F-vs-rename.sh assert-2.sh assert.sh \
+    descriptor-vs-rename.sh flush-initial.sh follow-name.sh \
+    overlay-headers.sh pipe-f2.sh retry.sh symlink.sh tail-n0f.sh \
+    truncate.sh wait.sh
