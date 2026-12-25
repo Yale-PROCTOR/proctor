@@ -53,7 +53,7 @@ def test_default_pass_plan_is_unchanged() -> None:
         "--extern-ignore-param-type",
     ]
     assert dict(plan)["outparam"] == ["--outparam-simplify"]
-    assert dict(plan)["io"] == ["--io-assume-to-str-ok"]
+    assert dict(plan)["io"] == []
     assert dict(plan)["unsafe"] == [
         "--unsafe-remove-unused",
         "--unsafe-remove-no-mangle",

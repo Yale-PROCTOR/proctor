@@ -46,7 +46,7 @@ PASS_PLAN = (
     ("pointer-epoch-split", ()),
     ("pointer-array-local-provenance", ()),
     ("pointer", ("--pointer-skip-preprocessing",)),
-    ("io", ("--io-assume-to-str-ok",)),
+    ("io", ()),
     ("libc", ()),
     ("static", ()),
     ("simpl", ()),

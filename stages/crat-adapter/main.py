@@ -34,7 +34,7 @@ PLUGINS: dict[str, tuple[str, list[str]]] = {
     "enum": ("punning", []),
     "prepare": ("enum", []),
     "pointer": ("enum", []),
-    "io": ("pointer", ["--io-assume-to-str-ok"]),
+    "io": ("pointer", []),
     "libc": ("io", []),
     "static": ("libc", []),
     "simpl": ("static", []),

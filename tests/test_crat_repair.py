@@ -287,6 +287,7 @@ def test_fixed_pipeline_builds_each_pass_and_preserves_input(
             assert commands[index + 1] == ["cargo", "build", "--quiet"]
     pointer = next(c for c in commands if "--pointer-skip-preprocessing" in c)
     assert pointer[pointer.index("--pass") + 1] == "pointer"
+    assert dict(STAGE.PASS_PLAN)["io"] == ()
     assert (envelope.inputs.rust_project / "lib.rs").read_bytes() == original
     assert not (output.outputs.rust_project / "target").exists()
     manifest = tomllib.loads((output.outputs.rust_project / "proctor.toml").read_text())
