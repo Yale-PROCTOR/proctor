@@ -558,11 +558,12 @@ create (char const *name)
 static void
 closeout (FILE *fp, int fd, pid_t pid, char const *name)
 {
-  if (fp != nullptr && fclose (fp) != 0 && ! ignorable (errno))
+  bool const has_stream = fp != nullptr;
+  if (has_stream && fclose (fp) != 0 && ! ignorable (errno))
     error (EXIT_FAILURE, errno, "%s", quotef (name));
   if (fd >= 0)
     {
-      if (fp == nullptr && close (fd) < 0)
+      if (!has_stream && close (fd) < 0)
         error (EXIT_FAILURE, errno, "%s", quotef (name));
       int j;
       for (j = 0; j < n_open_pipes; ++j)

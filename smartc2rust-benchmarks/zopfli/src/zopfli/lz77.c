@@ -301,14 +301,13 @@ static const unsigned char* GetMatch(const unsigned char* scan,
 
   if (sizeof(size_t) == 8) {
     /* 8 checks at once per array bounds check (size_t is 64-bit). */
-    while (scan < safe_end && *((size_t*)scan) == *((size_t*)match)) {
+    while (scan < safe_end && memcmp(scan, match, 8) == 0) {
       scan += 8;
       match += 8;
     }
   } else if (sizeof(unsigned int) == 4) {
     /* 4 checks at once per array bounds check (unsigned int is 32-bit). */
-    while (scan < safe_end
-        && *((unsigned int*)scan) == *((unsigned int*)match)) {
+    while (scan < safe_end && memcmp(scan, match, 4) == 0) {
       scan += 4;
       match += 4;
     }
