@@ -1,0 +1,9 @@
+{
+  "binary": "dump",
+  "argv": [],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "index 0: empty\nindex 1: key jane, value 100\nindex 2: empty\nindex 3: empty\nindex 4: key bob, value 11\nindex 5: empty\nindex 6: empty\nindex 7: key foo, value 10\nindex 8: key bazz, value 36\nindex 9: key x, value 200\nindex 10: key bar, value 42\nindex 11: empty\nindex 12: key buzz, value 7\nindex 13: empty\nindex 14: empty\nindex 15: empty\n"
+  }
+}

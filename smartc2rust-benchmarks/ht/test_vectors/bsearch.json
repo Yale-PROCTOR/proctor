@@ -1,0 +1,9 @@
+{
+  "binary": "bsearch",
+  "argv": [],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "bsearch: value of 'bob' is 11\nbinary_search: value of 'bob' is 11\n"
+  }
+}

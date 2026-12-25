@@ -1,0 +1,9 @@
+{
+  "binary": "lsearch",
+  "argv": [],
+  "stdin": "",
+  "rc": 0,
+  "stdout": {
+    "pattern": "linear_search: value of 'bob' is 11\n"
+  }
+}

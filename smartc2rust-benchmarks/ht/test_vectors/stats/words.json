@@ -1,0 +1,7 @@
+{
+  "binary": "stats",
+  "argv": [],
+  "stdin": "x y x\n",
+  "rc": 0,
+  "stdout": {"pattern": "len=2 cap=16 avgprobe=1.000\n"}
+}

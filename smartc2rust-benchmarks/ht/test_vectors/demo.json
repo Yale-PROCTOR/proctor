@@ -1,0 +1,9 @@
+{
+  "binary": "ht",
+  "argv": [],
+  "stdin": "foo bar the bar bar bar the\n",
+  "rc": 0,
+  "stdout": {
+    "pattern": "foo 1\nbar 4\nthe 2\n3\n"
+  }
+}

@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+cd "$DEFAULT_RUN_DIR"
+name=${CANDO_TEST_VECTOR##*/}
+name=${name%.json}
+bash -o pipefail -c 'gzip -dc "$1" | "$2"' \
+    "$0" "$TEST_RESOURCES/$name.txt.gz" "$CANDO_CANDIDATE_BIN" > result
+diff -u "$TEST_RESOURCES/stats-$name.txt" result >&2
