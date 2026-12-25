@@ -28,6 +28,25 @@ normalize() {
         "$in_file" > "$out_file"
 }
 
+# Only these cases reach the credential changes. An explicit group replaces
+# the user's group list, and an unknown numeric UID retains the caller's GID.
+expected_credentials() {
+    local uid groups
+    case "$1" in
+        5|14|16) uid=0 ;;
+        7)       uid=1000 ;;
+        11|12)   uid=0; groups=0 ;;
+        13|19)   uid=$(id -ru) ;;
+        15)      uid=65534 ;;
+        17)      uid=4294967295; groups=$(id -rg) ;; # (uid_t)-1
+        *)       return 1 ;;
+    esac
+    if [ -z "$groups" ]; then
+        groups=$(id -G "$uid" 2>/dev/null) || groups=$(id -rg)
+    fi
+    printf 'setgroups %s\nsetgid %s\nsetuid %s\n' "$groups" "${groups%% *}" "$uid"
+}
+
 # run_case <test_num> <test_name> <binary> <args...>
 run_case() {
     local test_num="$1"
@@ -67,7 +86,14 @@ run_case() {
 
     echo "Running: $test_name with binary ./$binary args: ${args[*]}" >> "$tmp_log"
 
-    "./$binary" "${args[@]}" > "$actual_stdout" 2> "$actual_stderr"
+    local expected_calls
+    local actual_calls="$ACTUAL_DIR/${test_name}_credentials.txt"
+    if expected_calls=$(expected_credentials "$test_num"); then
+        LD_PRELOAD="./mock_credentials.so${LD_PRELOAD:+:$LD_PRELOAD}" \
+            "./$binary" "${args[@]}" 9> "$actual_calls" > "$actual_stdout" 2> "$actual_stderr"
+    else
+        "./$binary" "${args[@]}" > "$actual_stdout" 2> "$actual_stderr"
+    fi
     local rc=$?
     echo "$rc" > "$actual_exitcode"
 
@@ -83,6 +109,10 @@ run_case() {
     normalize "$expected_stderr" "su-exec" "$norm_expected_stderr"
 
     local test_passed=true
+
+    if [ -n "$expected_calls" ] && ! diff -u - "$actual_calls" <<< "$expected_calls" >> "$tmp_log" 2>&1; then
+        test_passed=false
+    fi
 
     if [ ! -f "$expected_stdout" ] || [ ! -f "$expected_stderr" ] || [ ! -f "$expected_exitcode" ]; then
         echo "Expected files not found for $test_name" >> "$tmp_log"

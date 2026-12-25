@@ -3,6 +3,7 @@ set -eu
 cd "$DEFAULT_RUN_DIR"
 cp -R "$TEST_RESOURCES"/. .
 test -x "${CANDO_CANDIDATE_BIN:?missing candidate binary}"
+cc -shared -fPIC mock_credentials.c -o mock_credentials.so
 for i in $(seq 1 20); do
     ln -s "$CANDO_CANDIDATE_BIN" "test_su_exec_t$i"
 done
