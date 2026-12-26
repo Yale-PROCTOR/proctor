@@ -1,0 +1,64 @@
+[run]
+provides = ["c_project"]
+
+[bench.layout]
+c_project = "."
+
+[testing]
+after_each_stage = false
+
+[pipeline]
+order = [
+  "c2rust",
+  "crat",
+  "test_setup",
+  "test_run",
+]
+
+[stages.c2rust]
+uses = "stages/c2rust-adapter"
+timeout_s = 600
+
+[stages.crat]
+uses = "stages/crat-adapter"
+timeout_s = 600
+
+[stages.crat.config]
+passes = [
+  "expand",
+  "extern",
+  "preprocess",
+  "simpl",
+  "unsafe",
+  "unexpand",
+  "split",
+  "bin",
+]
+
+[stages.crat.config.pass_args]
+simpl = ["--simpl-keep-initializers"]
+unsafe = [
+  "--unsafe-remove-unused",
+  "--unsafe-remove-no-mangle",
+  "--unsafe-replace-pub",
+  "--unsafe-remove-extern-c",
+  "--unsafe-keep-binding-names",
+]
+
+[stages.test_setup]
+uses = "stages/test-setup"
+timeout_s = 600
+
+[stages.test_setup.config]
+strategy = "cando2"
+vectors = "test_vectors"
+
+[stages.test_run]
+uses = "stages/test-infrastructure"
+timeout_s = 600
+
+[stages.test_run.config]
+command = "run"
+strategy = "cando2"
+collect_coverage = false
+complete_vectors = false
