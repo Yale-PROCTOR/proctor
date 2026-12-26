@@ -77,6 +77,15 @@ def test_final_pass_still_selects_canonical_prefix() -> None:
     ]
 
 
+def test_union_is_opt_in_after_preprocess() -> None:
+    assert ADAPTER.resolve_pass_plan({"final_pass": "union"}) == [
+        *ADAPTER.resolve_pass_plan({"final_pass": "preprocess"}),
+        ("union", []),
+    ]
+    passes = ["preprocess", "union", "pointer"]
+    assert ADAPTER.resolve_pass_plan({"passes": passes}) == [(p, []) for p in passes]
+
+
 def test_prepare_is_an_explicit_opt_in_branch() -> None:
     assert ADAPTER.resolve_pass_plan({"final_pass": "prepare"}) == [
         ("expand", []),

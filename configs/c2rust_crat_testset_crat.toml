@@ -62,6 +62,7 @@ timeout_s = 600
 passes = [
   "expand",
   "preprocess",
+  "union",
   "pointer",
   "io",
   "libc",
