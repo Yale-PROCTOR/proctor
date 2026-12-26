@@ -20,6 +20,9 @@ order = [
 uses = "stages/c2rust-adapter"
 timeout_s = 600
 
+[stages.c2rust.config]
+skip_executable_exports = true
+
 [stages.crat]
 uses = "stages/crat-adapter"
 timeout_s = 600

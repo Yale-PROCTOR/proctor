@@ -12,6 +12,7 @@ c_project = "required"
 rust_project = true
 
 [config]
+skip_executable_exports = { type = "bool", default = false, doc = "Skip header discovery and emit an empty c_exposed_fns list for executable targets" }
 check_build = { type = "bool", default = true, doc = "cargo build the transpiled project before reporting success" }
 preset = { type = "string", default = "test", doc = "CMake preset to use when CMakePresets.json exists" }
 cmake_cache_variables = { type = "table", doc = "CMake cache variable overrides for this translation" }

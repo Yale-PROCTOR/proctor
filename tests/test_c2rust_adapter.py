@@ -347,6 +347,51 @@ def translation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeTranslat
     return case
 
 
+@pytest.mark.parametrize(
+    ("kind", "skip", "expected"),
+    [
+        ("EXECUTABLE", None, ["api"]),
+        ("EXECUTABLE", False, ["api"]),
+        ("EXECUTABLE", True, []),
+        ("SHARED_LIBRARY", True, ["api"]),
+    ],
+)
+def test_skip_executable_exports(
+    translation: FakeTranslation,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+    skip: bool | None,
+    expected: list[str],
+) -> None:
+    monkeypatch.setattr(
+        ADAPTER, "read_targets", lambda _: [ADAPTER.Artifact("example", kind, [], [])]
+    )
+
+    def discover(commands: list[dict[str, Any]], source: Path) -> list[str]:
+        assert expected, "executable header discovery should have been skipped"
+        return ["api"]
+
+    monkeypatch.setattr(ADAPTER, "exposed_functions", discover)
+    translation.envelope["config"]["check_build"] = False
+    if skip is not None:
+        translation.envelope["config"]["skip_executable_exports"] = skip
+    result = ADAPTER.run_stage(translation.envelope)
+    config = tomllib.loads((translation.output / "config.toml").read_text())
+    assert config["c_exposed_fns"] == expected
+    assert result["metrics"]["exposed_fns"] == len(expected)
+    assert result["config_used"]["skip_executable_exports"] is bool(skip)
+
+
+def test_reject_non_boolean_skip_executable_exports(
+    translation: FakeTranslation,
+) -> None:
+    translation.envelope["config"]["skip_executable_exports"] = "false"
+    with pytest.raises(
+        ADAPTER.StageFailure, match="skip_executable_exports must be a boolean"
+    ):
+        ADAPTER.run_stage(translation.envelope)
+
+
 def test_multiple_executables_keep_cmake_ownership_of_modules(
     translation: FakeTranslation, monkeypatch: pytest.MonkeyPatch
 ) -> None:

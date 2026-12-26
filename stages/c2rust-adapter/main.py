@@ -791,6 +791,9 @@ def build_with_repair(
 
 def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     config = envelope.get("config", {})
+    skip_executable_exports = config.get("skip_executable_exports", False)
+    if not isinstance(skip_executable_exports, bool):
+        raise StageFailure("skip_executable_exports must be a boolean")
     cache_variables = config.get("cmake_cache_variables", {})
     if not isinstance(cache_variables, dict):
         raise StageFailure("cmake_cache_variables must be a table")
@@ -855,12 +858,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     commands_file = build_dir / "compile_commands.json"
     compile_commands = json.loads(commands_file.read_text(encoding="utf-8"))
 
-    # 2. external API discovery (libraries preserve these signatures)
-    started = time.monotonic()
-    exposed = exposed_functions(compile_commands, source_dir)
-    timings["api_discovery_s"] = round(time.monotonic() - started, 2)
-
-    # 3. keep only the compile commands belonging to real targets
+    # 2. keep only the compile commands belonging to real targets
     targets = read_targets(build_dir)
     if not targets:
         raise StageFailure("cmake codemodel reports no executable/library targets")
@@ -881,6 +879,15 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     target_name = selection.target_name
     bin_name = selection.bin_name
     extra_libs = selection.extra_libs
+
+    # 3. external API discovery (libraries preserve these signatures)
+    started = time.monotonic()
+    exposed = (
+        []
+        if skip_executable_exports and selection.target_kind == "executable"
+        else exposed_functions(compile_commands, source_dir)
+    )
+    timings["api_discovery_s"] = round(time.monotonic() - started, 2)
 
     # 4. transpile
     started = time.monotonic()
@@ -943,6 +950,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
         "outputs": {"rust_project": dst, "rule_set": None},
         "config_used": {
             "check_build": bool(config.get("check_build", True)),
+            "skip_executable_exports": skip_executable_exports,
             "preset": preset_name if preset_flag else None,
             **({"cmake_cache_variables": cache_variables} if cache_variables else {}),
             **({"repair_model": repair_model} if repair_model is not None else {}),
