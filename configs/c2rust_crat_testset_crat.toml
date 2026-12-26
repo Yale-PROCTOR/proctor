@@ -56,6 +56,7 @@ timeout_s = 600
 [stages.test_setup.config]
 strategy = "cando2"
 vectors = "test_vectors"
+rustflags = ["-Zon-broken-pipe=inherit"]
 
 [stages.crat_final]
 uses = "stages/crat-adapter"

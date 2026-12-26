@@ -2,10 +2,34 @@
 
 import argparse
 import json
-import os
+import subprocess
+import tomllib
 from pathlib import Path
 
+import tomli_w
+
 TESTINFRA = Path(__file__).resolve().parent.parent / "test-infrastructure"
+
+
+def install_rustflags(project: Path, flags: list[str]) -> None:
+    cargo = project / ".cargo"
+    cargo.mkdir(exist_ok=True)
+    # Cargo prefers the extensionless file when both names exist.
+    path = cargo / "config"
+    if not path.exists():
+        path = cargo / "config.toml"
+    settings = tomllib.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    build = settings.setdefault("build", {})
+    if not isinstance(build, dict):
+        raise ValueError(f"expected a [build] table in {path}")
+    existing = build.get("rustflags", [])
+    if isinstance(existing, str):
+        existing = existing.split()
+    if not isinstance(existing, list):
+        raise ValueError(f"expected a string or array for build.rustflags in {path}")
+    if existing[-len(flags) :] != flags:
+        build["rustflags"] = existing + flags
+        path.write_text(tomli_w.dumps(settings), encoding="utf-8")
 
 
 def main() -> int:
@@ -19,6 +43,13 @@ def main() -> int:
         envelope = json.loads(args.input.read_text(encoding="utf-8"))
         stage_id = envelope["stage_id"]
         config = envelope.setdefault("config", {})
+        rustflags = config.get("rustflags", [])
+        if not isinstance(rustflags, list) or not all(
+            isinstance(flag, str) and flag.strip() for flag in rustflags
+        ):
+            raise ValueError(
+                "test_setup rustflags must be an array of non-empty strings"
+            )
         directory = config.get("vectors", "test_vectors")
         if not isinstance(directory, str) or not directory.strip():
             raise ValueError("test_setup requires a non-empty vectors path")
@@ -34,8 +65,7 @@ def main() -> int:
         workdir.mkdir(parents=True, exist_ok=True)
         forwarded = workdir / "testinfra_input.json"
         forwarded.write_text(json.dumps(envelope), encoding="utf-8")
-        os.execvp(
-            "uv",
+        result = subprocess.run(
             [
                 "uv",
                 "run",
@@ -48,6 +78,11 @@ def main() -> int:
                 str(args.output.absolute()),
             ],
         )
+        if result.returncode == 0 and rustflags:
+            output = json.loads(args.output.read_text(encoding="utf-8"))
+            if output["status"] == "success":
+                install_rustflags(Path(output["outputs"]["rust_project"]), rustflags)
+        return result.returncode
     except (KeyError, OSError, TypeError, ValueError) as exc:
         failure = {
             "schema_version": 1,

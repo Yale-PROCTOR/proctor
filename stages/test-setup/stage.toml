@@ -1,7 +1,7 @@
 id = "test_setup"
 version = "0.1.0"
 description = "Install the C project's supplied test vectors in the translated Rust project."
-exec = ["python3", "main.py"]
+exec = ["uv", "run", "--project", "../..", "python3", "main.py"]
 warmup = ["uv", "sync", "--project", "../test-infrastructure"]
 
 [requires]
@@ -10,3 +10,6 @@ rust_project = "required"
 
 [produces]
 rust_project = true
+
+[config]
+rustflags = { type = "array", default = [], doc = "Rust compiler arguments to append to the output project's Cargo build.rustflags" }

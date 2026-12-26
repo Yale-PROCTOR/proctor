@@ -3,6 +3,8 @@ isolation — all via the fake stage."""
 
 import json
 import os
+import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -67,8 +69,23 @@ def test_bench_runs_all_cases(tmp_path: Path) -> None:
     assert (case_dir / "stages" / "00-a" / "stage_output.json").is_file()
 
 
+@pytest.fixture
+def fake_testinfra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = Path(__file__).parents[1]
+    uv = tmp_path / "uv"
+    uv.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1 $2 $3 $4" = "run --project ../.. python3" ]; then\n'
+        f'    shift 4\n    exec "{sys.executable}" "$@"\nfi\n'
+        f'[ "$1 $2 $3 $4" = "run --directory {root}/stages/test-infrastructure testinfra-stage" ] || exit 2\n'
+        f'shift 4\nexec python3 "{FAKE / "main.py"}" "$@"\n'
+    )
+    uv.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+
+
 def test_comparison_setup_uses_each_cases_recorded_vectors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, fake_testinfra: None
 ) -> None:
     root = Path(__file__).parents[1]
     raw = load_config([root / "configs" / "comparison_smartc2rust.toml"])
@@ -80,14 +97,6 @@ def test_comparison_setup_uses_each_cases_recorded_vectors(
     raw["run"]["provides"].append("rust_project")
     raw["run"]["output_dir"] = str(tmp_path / "runs")
     config = PipelineConfig.from_dict(raw)
-    uv = tmp_path / "uv"
-    uv.write_text(
-        "#!/bin/sh\n"
-        f'[ "$1 $2 $3 $4" = "run --directory {root}/stages/test-infrastructure testinfra-stage" ] || exit 2\n'
-        f'shift 4\nexec python3 "{FAKE / "main.py"}" "$@"\n'
-    )
-    uv.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     corpus = tmp_path / "corpus"
     for name in ("first", "second", "empty", "missing"):
         (corpus / name / "c2rust").mkdir(parents=True)
@@ -112,11 +121,79 @@ def test_comparison_setup_uses_each_cases_recorded_vectors(
             "vectors": str(recorded),
         }
         assert (recorded / "suite" / f"{name}.json").is_file()
+        assert not (run.final["rust_project"] / ".cargo").exists()
     for name in ("empty", "missing"):
         run = runs[name]
         assert isinstance(run, RunResult) and not run.ok
         assert "test_vectors" in str(run.stages[0].error)
     assert config.stages["test_setup"].config["vectors"] == "test_vectors"
+
+
+@pytest.mark.parametrize(
+    "filename", ["c2rust_crat_testset.toml", "c2rust_crat_testset_crat.toml"]
+)
+def test_testset_setup_installs_rustflags_in_the_output(
+    tmp_path: Path, fake_testinfra: None, filename: str
+) -> None:
+    root = Path(__file__).parents[1]
+    raw = load_config([root / "configs" / filename])
+    raw["pipeline"]["order"] = ["test_setup"]
+    raw["run"]["provides"].append("rust_project")
+    raw["run"]["output_dir"] = str(tmp_path / "runs")
+    corpus = tmp_path / "corpus"
+    for case in ("fresh", "existing", "configured"):
+        (corpus / case / "c2rust").mkdir(parents=True)
+        vectors = corpus / case / "test_vectors"
+        vectors.mkdir()
+        (vectors / "case.json").write_text("{}")
+    flag = "-Zon-broken-pipe=inherit"
+    existing = corpus / "existing/c2rust/.cargo/config"
+    existing.parent.mkdir()
+    existing.write_text('[build]\njobs = 2\nrustflags = "-C debuginfo=1"\n')
+    configured = corpus / "configured/c2rust/.cargo/config.toml"
+    configured.parent.mkdir()
+    configured.write_text(f'[build]\nrustflags = ["{flag}"]\n')
+
+    result = run_bench(PipelineConfig.from_dict(raw), root, corpus, name="flags")
+    assert result.ok
+    for outcome in result.outcomes:
+        run = outcome.run
+        assert isinstance(run, RunResult)
+        original = run.run_dir / "inputs/rust/.cargo"
+        cargo = run.final["rust_project"] / ".cargo"
+        if outcome.case.name == "existing":
+            assert (original / "config").read_bytes() == existing.read_bytes()
+            assert not (cargo / "config.toml").exists()
+            assert tomllib.loads((cargo / "config").read_text())["build"] == {
+                "jobs": 2,
+                "rustflags": ["-C", "debuginfo=1", flag],
+            }
+        elif outcome.case.name == "configured":
+            assert (cargo / "config.toml").read_bytes() == configured.read_bytes()
+        else:
+            assert not original.exists()
+            settings = tomllib.loads((cargo / "config.toml").read_text())
+            assert settings["build"]["rustflags"] == [flag]
+
+
+@pytest.mark.parametrize("flags", ["-Awarnings", ["-C", 1], [" "]])
+def test_setup_rejects_invalid_rustflags(
+    tmp_path: Path, fake_testinfra: None, flags: object
+) -> None:
+    root = Path(__file__).parents[1]
+    raw = load_config([root / "configs/c2rust_crat_testset.toml"])
+    raw["pipeline"]["order"] = ["test_setup"]
+    raw["run"]["provides"].append("rust_project")
+    raw["run"]["output_dir"] = str(tmp_path / "runs")
+    raw["stages"]["test_setup"]["config"]["rustflags"] = flags
+    corpus = tmp_path / "corpus"
+    (corpus / "case/c2rust").mkdir(parents=True)
+    (corpus / "case/test_vectors").mkdir()
+    (corpus / "case/test_vectors/test.json").write_text("{}")
+    result = run_bench(PipelineConfig.from_dict(raw), root, corpus, name="invalid")
+    run = result.outcomes[0].run
+    assert isinstance(run, RunResult) and not run.ok
+    assert "rustflags" in str(run.stages[0].error)
 
 
 def test_bench_isolates_failures(tmp_path: Path) -> None:
