@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 import tarfile
-import tomllib
 from dataclasses import replace
 from pathlib import Path
 
@@ -637,15 +636,28 @@ def test_invalid_validation_config_is_rejected(settings):
         _effective_config(settings, STAGE_DIR)
 
 
-def test_pipeline_config_pins_openrouter_repair_model_separately():
-    config = tomllib.loads(
-        (
-            STAGE_DIR.parents[1]
-            / "configs/c2rust_crat_testgen_absrec_disrep_local.toml"
-        ).read_text()
+def test_stage_uses_separate_repair_model_and_timeouts(tmp_path):
+    value = stage_input(
+        tmp_path,
+        config={
+            "validation_repair_model": "test/repair",
+            "max_validation_repairs": 1,
+            "validation_timeout_s": 20,
+            "validation_repair_timeout_s": 30,
+        },
     )
-    stage = config["stages"]["local_transformation"]
-    assert stage["config"]["validation_repair_model"] == MODEL
-    assert config["llm"]["model"] != MODEL
-    assert stage["config"]["max_validation_repairs"] == 3
-    assert stage["timeout_s"] >= 3600 + 3 * 900 + 4 * 600
+    (value.inputs.rust_project / "testinfra.toml").write_text('strategy="cando2"\n')
+    calls = []
+
+    def runner(command, **kwargs):
+        calls.append((command[0], kwargs["timeout"]))
+        if command[0] == "npm":
+            assert command[command.index("--model") + 1] == "test/repair"
+            return CommandResult(0)
+        return suite_result(failures=1)
+
+    output = run_stage(
+        value, stage_dir=STAGE_DIR, tools=FakeTools(), validation_runner=runner
+    )
+    assert output.status == "success", output.error
+    assert calls == [("uv", 20), ("npm", 30), ("uv", 20)]

@@ -10,20 +10,27 @@ from pathlib import Path
 
 import pytest
 
-from proctor.config.load import load_config
 from proctor.config.model import PipelineConfig
 from proctor.orchestrator.run import resume_run, start_run
 
 REPO = Path(__file__).parent.parent.parent
 FIXTURE = REPO / "tests" / "e2e" / "fixtures" / "001_helloworld" / "c2rust"
-SMOKE_CONFIG = REPO / "tests" / "e2e" / "crat_smoke.toml"
 
 pytestmark = pytest.mark.e2e
 
 
 def test_crat_pipeline_end_to_end(tmp_path: Path) -> None:
-    merged = load_config([SMOKE_CONFIG], [f"run.output_dir='{tmp_path / 'runs'}'"])
-    config = PipelineConfig.from_dict(merged)
+    config = PipelineConfig.from_dict(
+        {
+            "run": {
+                "output_dir": str(tmp_path / "runs"),
+                "provides": ["rust_project", "test_package"],
+            },
+            "testing": {"after_each_stage": True},
+            "pipeline": {"order": ["crat"]},
+            "stages": {"crat": {"uses": "stages/crat-adapter", "timeout_s": 3600}},
+        }
+    )
 
     result = start_run(
         config,
@@ -33,7 +40,7 @@ def test_crat_pipeline_end_to_end(tmp_path: Path) -> None:
             "rust_project": FIXTURE,
             "test_package": FIXTURE.parent / "tests",
         },
-        config_files=[SMOKE_CONFIG],
+        config_files=[],
         overrides=[],
         item="Public-Tests/B01_synthetic/001_helloworld",
     )

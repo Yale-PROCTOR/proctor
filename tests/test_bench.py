@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from proctor.config.load import ConfigError, load_config
+from proctor.config.load import ConfigError
 from proctor.config.model import PipelineConfig
 from proctor.contracts.stage_io import StageInput, StageOutput
 from proctor.orchestrator.bench import (
@@ -84,19 +84,34 @@ def fake_testinfra(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
 
 
-def test_comparison_setup_uses_each_cases_recorded_vectors(
+def _setup_config(tmp_path: Path, **settings: object) -> PipelineConfig:
+    return PipelineConfig.from_dict(
+        {
+            "run": {
+                "provides": ["c_project", "rust_project"],
+                "output_dir": str(tmp_path / "runs"),
+            },
+            "bench": {"layout": {"c_project": ".", "rust_project": "c2rust"}},
+            "pipeline": {"order": ["test_setup"]},
+            "stages": {
+                "test_setup": {
+                    "uses": "stages/test-setup",
+                    "config": {
+                        "strategy": "cando2",
+                        "vectors": "test_vectors",
+                        **settings,
+                    },
+                }
+            },
+        }
+    )
+
+
+def test_setup_uses_each_cases_recorded_vectors(
     tmp_path: Path, fake_testinfra: None
 ) -> None:
     root = Path(__file__).parents[1]
-    raw = load_config([root / "configs" / "comparison_smartc2rust.toml"])
-    assert raw["run"]["provides"] == ["c_project"]
-    assert raw["pipeline"]["order"][:3] == ["c2rust", "crat", "test_setup"]
-
-    # Run the real adapter and capture the config it sends to testinfra-stage.
-    raw["pipeline"]["order"] = ["test_setup"]
-    raw["run"]["provides"].append("rust_project")
-    raw["run"]["output_dir"] = str(tmp_path / "runs")
-    config = PipelineConfig.from_dict(raw)
+    config = _setup_config(tmp_path)
     corpus = tmp_path / "corpus"
     for name in ("first", "second", "empty", "missing"):
         (corpus / name / "c2rust").mkdir(parents=True)
@@ -129,24 +144,18 @@ def test_comparison_setup_uses_each_cases_recorded_vectors(
     assert config.stages["test_setup"].config["vectors"] == "test_vectors"
 
 
-@pytest.mark.parametrize(
-    "filename", ["c2rust_crat_testset.toml", "c2rust_crat_testset_crat.toml"]
-)
-def test_testset_setup_installs_rustflags_in_the_output(
-    tmp_path: Path, fake_testinfra: None, filename: str
+@pytest.mark.parametrize("flag", ["-Zon-broken-pipe=inherit", "-Copt-level=1"])
+def test_setup_installs_rustflags_in_the_output(
+    tmp_path: Path, fake_testinfra: None, flag: str
 ) -> None:
     root = Path(__file__).parents[1]
-    raw = load_config([root / "configs" / filename])
-    raw["pipeline"]["order"] = ["test_setup"]
-    raw["run"]["provides"].append("rust_project")
-    raw["run"]["output_dir"] = str(tmp_path / "runs")
+    config = _setup_config(tmp_path, rustflags=[flag])
     corpus = tmp_path / "corpus"
     for case in ("fresh", "existing", "configured"):
         (corpus / case / "c2rust").mkdir(parents=True)
         vectors = corpus / case / "test_vectors"
         vectors.mkdir()
         (vectors / "case.json").write_text("{}")
-    flag = "-Zon-broken-pipe=inherit"
     existing = corpus / "existing/c2rust/.cargo/config"
     existing.parent.mkdir()
     existing.write_text('[build]\njobs = 2\nrustflags = "-C debuginfo=1"\n')
@@ -154,7 +163,7 @@ def test_testset_setup_installs_rustflags_in_the_output(
     configured.parent.mkdir()
     configured.write_text(f'[build]\nrustflags = ["{flag}"]\n')
 
-    result = run_bench(PipelineConfig.from_dict(raw), root, corpus, name="flags")
+    result = run_bench(config, root, corpus, name="flags")
     assert result.ok
     for outcome in result.outcomes:
         run = outcome.run
@@ -181,16 +190,12 @@ def test_setup_rejects_invalid_rustflags(
     tmp_path: Path, fake_testinfra: None, flags: object
 ) -> None:
     root = Path(__file__).parents[1]
-    raw = load_config([root / "configs/c2rust_crat_testset.toml"])
-    raw["pipeline"]["order"] = ["test_setup"]
-    raw["run"]["provides"].append("rust_project")
-    raw["run"]["output_dir"] = str(tmp_path / "runs")
-    raw["stages"]["test_setup"]["config"]["rustflags"] = flags
+    config = _setup_config(tmp_path, rustflags=flags)
     corpus = tmp_path / "corpus"
     (corpus / "case/c2rust").mkdir(parents=True)
     (corpus / "case/test_vectors").mkdir()
     (corpus / "case/test_vectors/test.json").write_text("{}")
-    result = run_bench(PipelineConfig.from_dict(raw), root, corpus, name="invalid")
+    result = run_bench(config, root, corpus, name="invalid")
     run = result.outcomes[0].run
     assert isinstance(run, RunResult) and not run.ok
     assert "rustflags" in str(run.stages[0].error)

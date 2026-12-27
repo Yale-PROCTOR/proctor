@@ -195,15 +195,8 @@ def test_run_pass_selects_prepare_without_special_arguments(
     assert commands[0][7:-1] == []
 
 
-def test_local_pipeline_selects_prepare_in_exact_order() -> None:
-    import tomllib
-
-    config = tomllib.loads(
-        (REPO / "configs" / "c2rust_crat_local.toml").read_text(encoding="utf-8")
-    )
-    crat = config["stages"]["crat"]["config"]
-
-    assert crat["passes"] == [
+def test_explicit_prepare_sequence_preserves_pass_order() -> None:
+    passes = [
         "expand",
         "extern",
         "preprocess",
@@ -215,8 +208,9 @@ def test_local_pipeline_selects_prepare_in_exact_order() -> None:
         "split",
         "bin",
     ]
-    assert "libc" not in crat["passes"]
-    assert "pass_args" not in crat
+    plan = ADAPTER.resolve_pass_plan({"passes": passes})
+    assert [plugin for plugin, _ in plan] == passes
+    assert dict(plan)["prepare"] == []
 
 
 @pytest.mark.parametrize(

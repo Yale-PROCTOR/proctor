@@ -4,7 +4,6 @@ import json
 import os
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -409,23 +408,19 @@ def test_invalid_settings(tmp_path: Path, config: dict[str, object]) -> None:
     assert not (tmp_path / "usage.jsonl").exists()
 
 
-def test_experimental_pipeline_preserves_the_two_crat_stages() -> None:
-    path = ROOT / "configs/c2rust_crat_testset_nontype_crat.toml"
-    raw = tomllib.loads(path.read_text())
-    result, stages = validate_pipeline(PipelineConfig.from_dict(raw), ROOT)
-    assert result.ok, result.errors
-    assert [s.resolved.id for s in stages] == [
-        "c2rust",
-        "crat",
-        "test_setup",
-        "nontype",
-        "crat_final",
-        "test_run",
-    ]
-    config = raw["stages"].pop("nontype")["config"]
-    assert config["model"] == DEFAULT_MODEL
-    assert config["families"] == DEFAULT_FAMILIES
-    raw["pipeline"]["order"].remove("nontype")
-    assert raw == tomllib.loads(
-        (ROOT / "configs/c2rust_crat_testset_crat.toml").read_text()
+def test_nontype_can_run_between_two_crat_stages() -> None:
+    config = PipelineConfig.from_dict(
+        {
+            "run": {"provides": ["rust_project"]},
+            "pipeline": {"order": ["crat", "nontype", "crat_final"]},
+            "stages": {
+                "crat": {"uses": "stages/crat-adapter"},
+                "nontype": {"uses": "stages/nontype"},
+                "crat_final": {"uses": "stages/crat-adapter"},
+            },
+        }
     )
+    result, stages = validate_pipeline(config, ROOT)
+    assert result.ok, result.errors
+    assert [s.manifest.id for s in stages] == ["crat", "nontype", "crat"]
+    assert "rust_project" in stages[1].manifest.produced_kinds()

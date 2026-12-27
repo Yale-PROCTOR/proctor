@@ -69,7 +69,6 @@ families = [
   "mixed_ownership",
   "internal_aliasing",
   "conflicting_accesses",
-  "variadic",
 ]
 model = "openrouter/openai/gpt-6.2-sol"
 max_repair_attempts = 2

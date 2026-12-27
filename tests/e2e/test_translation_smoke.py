@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from proctor.config.load import load_config
 from proctor.config.model import PipelineConfig
 from proctor.contracts.manifest import ProjectManifest
 from proctor.orchestrator.run import resume_run, start_run
@@ -16,14 +15,21 @@ from proctor.testing.runner import run_tests
 
 REPO = Path(__file__).parent.parent.parent
 FIXTURE = REPO / "tests" / "e2e" / "fixtures" / "001_helloworld"
-SMOKE_CONFIG = REPO / "tests" / "e2e" / "translation_smoke.toml"
 
 pytestmark = pytest.mark.e2e
 
 
 def test_c_source_to_tested_rust(tmp_path: Path) -> None:
-    merged = load_config([SMOKE_CONFIG], [f"run.output_dir='{tmp_path / 'runs'}'"])
-    config = PipelineConfig.from_dict(merged)
+    config = PipelineConfig.from_dict(
+        {
+            "run": {"output_dir": str(tmp_path / "runs")},
+            "pipeline": {"order": ["c2rust", "crat"]},
+            "stages": {
+                "c2rust": {"uses": "stages/c2rust-adapter", "timeout_s": 1800},
+                "crat": {"uses": "stages/crat-adapter", "timeout_s": 3600},
+            },
+        }
+    )
 
     result = start_run(
         config,
@@ -33,7 +39,7 @@ def test_c_source_to_tested_rust(tmp_path: Path) -> None:
             "c_project": FIXTURE / "c",
             "test_package": FIXTURE / "tests",
         },
-        config_files=[SMOKE_CONFIG],
+        config_files=[],
         overrides=[],
         item="Public-Tests/B01_synthetic/001_helloworld",
     )
@@ -61,17 +67,43 @@ def test_c_source_to_tested_rust(tmp_path: Path) -> None:
 
 
 def test_time_and_helper_through_both_validation_runners(tmp_path: Path) -> None:
-    config = REPO / "configs" / "comparison_smartc2rust.toml"
-    merged = load_config([config], [f"run.output_dir='{tmp_path / 'runs'}'"])
-    merged["pipeline"]["order"] = ["c2rust", "crat", "test_setup"]
-    merged["stages"]["c2rust"]["config"] = {}
-    merged.pop("llm")
+    config = PipelineConfig.from_dict(
+        {
+            "run": {"output_dir": str(tmp_path / "runs"), "provides": ["c_project"]},
+            "pipeline": {"order": ["c2rust", "crat", "test_setup"]},
+            "stages": {
+                "c2rust": {"uses": "stages/c2rust-adapter", "timeout_s": 86400},
+                "crat": {
+                    "uses": "stages/crat-adapter",
+                    "timeout_s": 86400,
+                    "config": {
+                        "passes": [
+                            "expand",
+                            "extern",
+                            "preprocess",
+                            "enum",
+                            "simpl",
+                            "unsafe",
+                            "unexpand",
+                            "split",
+                            "bin",
+                        ]
+                    },
+                },
+                "test_setup": {
+                    "uses": "stages/test-setup",
+                    "timeout_s": 600,
+                    "config": {"strategy": "cando2", "vectors": "test_vectors"},
+                },
+            },
+        }
+    )
     result = start_run(
-        PipelineConfig.from_dict(merged),
+        config,
         REPO,
         name="translation-time",
         supplied_inputs={"c_project": REPO / "smartc2rust-benchmarks" / "time-1.9"},
-        config_files=[config],
+        config_files=[],
         overrides=[],
         item="time-1.9",
     )
