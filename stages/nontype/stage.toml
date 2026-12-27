@@ -1,6 +1,6 @@
 id = "nontype"
-version = "0.3.0"
-description = "Recover heterogeneous allocations, interior pointers and local variadic interfaces in one session before Crat."
+version = "0.4.0"
+description = "Recover heterogeneous allocations, mixed ownership, interior pointers and local variadic interfaces in one session before Crat."
 exec = ["uv", "run", "--project", "../..", "python3", "main.py"]
 
 [requires]
@@ -11,6 +11,6 @@ c_project = "optional"
 rust_project = true
 
 [config]
-families = { type = "array", default = ["heterogeneous_allocation", "interior_pointer", "variadic"], doc = "Select one or more of heterogeneous_allocation, interior_pointer and variadic in prompt order." }
+families = { type = "array", default = ["heterogeneous_allocation", "mixed_ownership", "interior_pointer", "variadic"], doc = "Select one or more of heterogeneous_allocation, mixed_ownership, interior_pointer and variadic in prompt order." }
 model = { type = "string", default = "openrouter/openai/gpt-6.2-sol", doc = "OpenCode provider/model identifier" }
 max_repair_attempts = { type = "integer", default = 2, doc = "Additional invocations after a failed build or test, zero disables repair" }
