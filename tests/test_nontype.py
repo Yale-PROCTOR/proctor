@@ -83,7 +83,8 @@ if tool == "opencode":
         assert args[args.index("--session")+1] == "ses_one"
         assert ("compile diagnostic" if source.read_text()=="broken" else "incorrect bytes") in prompt
     else:
-        assert "next: usize" in prompt and "next: *mut u8" in prompt
+        assert prompt.count("NO_TARGET") == 1
+        assert "{sections}" not in prompt
         if case != "no_target":
             assert "/c-reference" in prompt and str(Path.cwd().parent) not in prompt
             assert (mounts["/c-reference"] / "main.c").read_text() == "original"
@@ -96,7 +97,7 @@ if tool == "opencode":
         sys.exit(7)
     text = "Recovered the read position."
     if case == "no_target":
-        text = "NO_TARGET No stored cursor."
+        text = "NO_TARGET No applicable transformations."
         Path("Cargo.lock").write_text("refreshed")
     elif case not in ("empty", "incomplete"):
         if case == "repair" and "--session" not in args:
@@ -233,6 +234,14 @@ def test_transforms_and_validates_against_original_tests(tmp_path: Path) -> None
     assert out.status == "success", out.error
     assert out.metrics["outcome"] == "transformed"
     assert out.metrics["repair_attempts"] == 0
+    assert out.config_used["families"] == ["interior_pointer", "variadic"]
+    assert out.metadata["families"] == out.config_used["families"]
+    assert len(out.prompts) == len(out.metrics["attempts"]) == 1
+    prompt = (tmp_path / "logs/attempt-0/prompt.md").read_text()
+    assert "next: *mut u8" in prompt and "next: usize" in prompt
+    assert "args.arg::<i32>()" in prompt and "total(&[x, y])" in prompt
+    assert 'proctor-libc = "0.4.0"' in prompt
+    assert "use proctor_libc::{fprintf, Argument}" in prompt
     assert out.models[0].provider == "openrouter"
     assert out.models[0].model == "openai/gpt-6.2-sol"
     assert out.usage == UsageSummary(
@@ -253,6 +262,18 @@ def test_transforms_and_validates_against_original_tests(tmp_path: Path) -> None
     assert (
         "src/new.rs" in patch and "src/old.rs" in patch and "test_vectors" not in patch
     )
+
+
+@pytest.mark.parametrize("family", ["interior_pointer", "variadic"])
+def test_selects_one_family_for_the_session(tmp_path: Path, family: str) -> None:
+    out = invoke(tmp_path, "edit", families=[family])
+    assert out.status == "success", out.error
+    assert out.metadata["families"] == out.config_used["families"] == [family]
+    assert [p.id for p in out.prompts] == [f"nontype.{family}"]
+    prompt = (tmp_path / "logs/attempt-0/prompt.md").read_text()
+    assert ("next: usize" in prompt) == (family == "interior_pointer")
+    assert ("proctor_libc" in prompt) == (family == "variadic")
+    assert len(read_usage(tmp_path / "usage.jsonl")) == 1
 
 
 def test_no_target_passes_through_validated_input(tmp_path: Path) -> None:
@@ -279,11 +300,24 @@ def test_repair_continues_one_session_and_accounts_for_all_attempts(
     records = read_usage(tmp_path / "usage.jsonl")
     assert [r["attempt"] for r in records] == [1, 2, 3]
     assert [r["prompt_id"] for r in records] == [
-        "nontype.interior_pointer",
+        "nontype.interior_pointer.variadic",
         "nontype.repair",
         "nontype.repair",
     ]
     assert (tmp_path / "out/src/lib.rs").read_text() == "fixed"
+
+
+def test_variadic_repair_keeps_the_original_scope(tmp_path: Path) -> None:
+    out = invoke(tmp_path, "repair", families=["variadic"])
+    assert out.status == "success", out.error
+    assert [p.id for p in out.prompts] == [
+        "nontype.variadic",
+        "nontype.repair",
+        "nontype.repair",
+    ]
+    for i in (1, 2):
+        repair = (tmp_path / f"logs/attempt-{i}/prompt.md").read_text()
+        assert "interior" not in repair
 
 
 def test_repair_stops_at_the_configured_limit(tmp_path: Path) -> None:
@@ -322,6 +356,11 @@ def test_failed_candidates_are_never_published(tmp_path: Path, case: str) -> Non
         {"model": "invalid"},
         {"max_repair_attempts": -1},
         {"max_repair_attempts": True},
+        {"families": []},
+        {"families": "variadic"},
+        {"families": ["unknown"]},
+        {"families": [["variadic"]]},
+        {"families": ["variadic", "variadic"]},
         {"unsupported": 1},
     ],
 )
@@ -344,7 +383,9 @@ def test_experimental_pipeline_preserves_the_two_crat_stages() -> None:
         "crat_final",
         "test_run",
     ]
-    assert raw["stages"].pop("nontype")["config"]["model"] == DEFAULT_MODEL
+    config = raw["stages"].pop("nontype")["config"]
+    assert config["model"] == DEFAULT_MODEL
+    assert config["families"] == ["interior_pointer", "variadic"]
     raw["pipeline"]["order"].remove("nontype")
     assert raw == tomllib.loads(
         (ROOT / "configs/c2rust_crat_testset_crat.toml").read_text()

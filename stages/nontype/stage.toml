@@ -1,6 +1,6 @@
 id = "nontype"
-version = "0.1.0"
-description = "Recover stored interior pointers as positions before Crat's type-directed rewrites."
+version = "0.2.0"
+description = "Recover interior pointers and local variadic interfaces in one session before Crat."
 exec = ["uv", "run", "--project", "../..", "python3", "main.py"]
 
 [requires]
@@ -11,5 +11,6 @@ c_project = "optional"
 rust_project = true
 
 [config]
+families = { type = "array", default = ["interior_pointer", "variadic"], doc = "Transformation families to cover in one session. Select interior_pointer, variadic or both." }
 model = { type = "string", default = "openrouter/openai/gpt-6.2-sol", doc = "OpenCode provider/model identifier" }
 max_repair_attempts = { type = "integer", default = 2, doc = "Additional invocations after a failed build or test, zero disables repair" }

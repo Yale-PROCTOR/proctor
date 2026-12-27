@@ -1,4 +1,4 @@
-"""Recover interior pointers in a private Rust project and validate the edit."""
+"""Recover selected abstractions in one private session and validate the edit."""
 
 from __future__ import annotations
 
@@ -26,6 +26,16 @@ def settings(values: dict[str, Any]) -> dict[str, Any]:
     if unknown := values.keys() - defaults.keys():
         raise ValueError(f"Unknown nontype settings {sorted(unknown)}")
     config = defaults | values
+    families = config["families"]
+    if (
+        not isinstance(families, list)
+        or not families
+        or any(name not in defaults["families"] for name in families)
+        or len(set(families)) != len(families)
+    ):
+        raise ValueError(
+            f"families must be a nonempty list of distinct names from {defaults['families']}"
+        )
     model = config["model"]
     if (
         not isinstance(model, str)
@@ -64,10 +74,17 @@ def copy_project(source: Path, dest: Path, *, for_agent: bool = False) -> None:
     )
 
 
-def prepare_agent(source: Path, c_project: Path | None, project: Path) -> str:
+def prepare_agent(
+    source: Path, c_project: Path | None, project: Path, families: list[str]
+) -> str:
     copy_project(source, project, for_agent=True)
     external = {"*": "deny"}
-    prompt = (HERE / "interior_pointer.md").read_text(encoding="utf-8")
+    sections = [(HERE / f"{name}.md").read_text(encoding="utf-8") for name in families]
+    prompt = (
+        (HERE / "prompt.md")
+        .read_text(encoding="utf-8")
+        .format(sections="\n".join(sections))
+    )
     if c_project is not None:
         reference = project.parent / "c-reference"
         if c_project.is_dir():
@@ -220,7 +237,9 @@ def transform(
     if not (source / "testinfra.toml").is_file():
         raise ValueError("Missing testinfra.toml. Run test_setup before nontype.")
     original = sources(source)
-    prompt = prepare_agent(source, request.inputs.c_project, agent.project)
+    prompt = prepare_agent(
+        source, request.inputs.c_project, agent.project, config["families"]
+    )
     sandbox = Sandbox(work, source)
     for index in range(config["max_repair_attempts"] + 1):
         folder = logs / f"attempt-{index}"
@@ -259,9 +278,9 @@ def transform(
             raise RuntimeError(
                 f"{failure.splitlines()[0]} See {folder.name} for diagnostics"
             )
-        prompt = f"""Repair your interior-pointer transformation in the same Rust project.
-Keep the transformation and original behavior. Edit only the working Rust
-project. Preserve the supplied tests, fixtures and runner. The independent
+        prompt = f"""Repair your edit in the same Rust project.
+Keep the requested transformations and original behavior. Edit only the
+working Rust project. Preserve the supplied tests, fixtures and runner. The independent
 check used a disposable copy of your sources. Correct the issue in your
 working files. The stage will build and test a fresh copy again.
 
@@ -283,7 +302,7 @@ def run_stage(request: StageInput) -> StageOutput:
     error = None
     with tempfile.TemporaryDirectory(dir=workdir) as directory:
         work = Path(directory)
-        agent = OpenCode(request, config["model"], work / "project")
+        agent = OpenCode(request, config["model"], work / "project", config["families"])
         try:
             outcome = transform(request, config, work, artifacts, agent, attempts)
         except Exception as exc:
@@ -309,7 +328,7 @@ def run_stage(request: StageInput) -> StageOutput:
             for p in sorted(artifacts.rglob("*"))
             if p.is_file()
         ),
-        metadata={"agent": CLI, "transformation": "interior_pointer"},
+        metadata={"agent": CLI, "families": config["families"]},
         error=error,
     )
 

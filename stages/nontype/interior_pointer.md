@@ -1,6 +1,4 @@
-Find and rewrite persistent interior pointers in this Rust project translated
-from C. Work on all applicable occurrences in this project in one session.
-Preserve the original program's observable behavior, including edge cases.
+## Persistent interior pointers
 
 Look for a base pointer and another pointer that denotes a position or range
 within the same storage. The base can be fixed or growable. The view may
@@ -57,18 +55,4 @@ unsafe fn read(r: &mut Reader) -> u8 {
 Adapt the representation to the actual program. Prefer to retain the raw
 base, allocation, reallocation and free operations. A later compiler pass
 can convert them. Introduce a collection when it recovers a real abstraction
-such as an append sequence. Avoid unrelated cleanup or rewriting other unsafe
-operations. Update every affected caller and definition as needed.
-
-Edit the Rust implementation and necessary Cargo manifests in the working
-project. Use any original C source only for reference. Keep the supplied
-tests, harness, expected outputs and project metadata intact. Never bypass
-checks or change the behavior to match a particular test input.
-Use `cargo check` or the supplied `bash .scripts/run_tests.sh --json` when
-helpful. The stage will independently build and run the full supplied suite.
-Do not run the subsequent translation stages.
-
-Briefly report which positions you recovered and the invariants you kept.
-If no applicable target exists, leave the project unchanged and begin your
-final answer with NO_TARGET. If a target exists but you cannot complete the
-edit, report the obstacle instead of claiming NO_TARGET.
+such as an append sequence.

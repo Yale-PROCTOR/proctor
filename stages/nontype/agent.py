@@ -14,9 +14,12 @@ from proctor.usage.tracker import UsageTracker
 
 
 class OpenCode:
-    def __init__(self, request: StageInput, model: str, project: Path) -> None:
+    def __init__(
+        self, request: StageInput, model: str, project: Path, families: list[str]
+    ) -> None:
         self.model = ModelInfo(*model.split("/", 1))
         self.project = project
+        self.transformation = ".".join(families)
         self.session = None
         self.steps: list[Usage] = []
         self.prompts: list[PromptUse] = []
@@ -39,8 +42,8 @@ class OpenCode:
         )
 
     def run(self, prompt: str, logs: Path, sandbox: Sandbox) -> str:
-        purpose = "repair" if self.prompts else "interior_pointer"
-        self.prompts.append(PromptUse(f"nontype.{purpose}", 1))
+        purpose = "repair" if self.prompts else self.transformation
+        self.prompts.append(PromptUse(f"nontype.{purpose}", 2))
         (logs / "prompt.md").write_text(prompt, encoding="utf-8")
         attachment = self.project / ".nontype-prompt.md"
         attachment.unlink(missing_ok=True)
@@ -60,7 +63,7 @@ class OpenCode:
         if self.session:
             command.extend(["--session", self.session])
         else:
-            command.extend(["--title", "Recover interior pointers"])
+            command.extend(["--title", "Recover Rust abstractions"])
         command.append("Follow the attached instructions in this project.")
         trajectory = logs / "trajectory.jsonl"
         with trajectory.open("wb") as out, (logs / "agent.stderr").open("wb") as err:

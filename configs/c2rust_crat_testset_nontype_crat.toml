@@ -64,6 +64,7 @@ uses = "stages/nontype"
 timeout_s = 10800
 
 [stages.nontype.config]
+families = ["interior_pointer", "variadic"]
 model = "openrouter/openai/gpt-6.2-sol"
 max_repair_attempts = 2
 
