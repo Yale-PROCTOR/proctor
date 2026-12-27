@@ -1,15 +1,16 @@
 ## Internal aliasing
 
-Look for multiple paths to the same storage. A pointer in a field, an
-array or a local may stay live while another path mutates, moves or
-reclaims the storage. Trace where each path is created, saved and used.
-Which updates must other paths observe? Does the pointer remember a
-position in a buffer or the identity of an object?
+Look for positions and links the program retains for later use.
+A pointer in a field, an array or a local may stay live while another
+path mutates, moves or reclaims the storage. Trace where each path is
+created, saved and used. Which updates must other paths observe? Does
+the pointer remember a position in a buffer or the identity of an object?
 
 Prefer one owner with offsets, indices or stable handles. Borrow the
 target briefly at each use. Casting an address to an integer leaves the
-aliasing problem intact. Leave temporary borrows, uniquely owned trees
-without shared links and ordinary pointer conversions to Crat.
+aliasing problem intact. Conflicts confined to how a call or loop
+accesses the data belong to the conflicting accesses family. Leave
+ordinary borrows and uniquely owned trees without shared links to Crat.
 
 Use reference counting (including `Rc` or manual counts) or runtime
 borrow checks (`RefCell`) only when unavoidable. If you need either,

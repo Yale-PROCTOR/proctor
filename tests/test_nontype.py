@@ -28,6 +28,7 @@ DEFAULT_FAMILIES = [
     "heterogeneous_allocation",
     "mixed_ownership",
     "internal_aliasing",
+    "conflicting_accesses",
     "variadic",
 ]
 
@@ -249,6 +250,11 @@ def test_transforms_and_validates_against_original_tests(tmp_path: Path) -> None
     assert "if take" in prompt and "Input::Owned(bytes) => bytes" in prompt
     assert "next: *mut u8" in prompt and "r.next += 1" in prompt
     assert "next: *mut Node" in prompt and "nodes[a].next = b" in prompt
+    assert "update(p, p)" in prompt and "update(p)" in prompt
+    assert (
+        "shift(pair, &raw const (*pair)[0])" in prompt
+        and "shift(pair, &first)" in prompt
+    )
     assert "args.arg::<i32>()" in prompt and "total(&[x, y])" in prompt
     assert 'proctor-libc = "0.4.0"' in prompt
     assert "use proctor_libc::{fprintf, Argument}" in prompt
@@ -285,6 +291,8 @@ def test_selects_one_family_for_the_session(tmp_path: Path, family: str) -> None
     assert ("enum Input" in prompt) == (family == "mixed_ownership")
     assert ("struct Reader" in prompt) == (family == "internal_aliasing")
     assert ("struct Node" in prompt) == (family == "internal_aliasing")
+    assert ("update(p, p)" in prompt) == (family == "conflicting_accesses")
+    assert ("shift(pair, &first)" in prompt) == (family == "conflicting_accesses")
     assert ("proctor_libc" in prompt) == (family == "variadic")
     assert len(read_usage(tmp_path / "usage.jsonl")) == 1
 
@@ -330,7 +338,7 @@ def test_repair_continues_one_session_and_accounts_for_all_attempts(
     records = read_usage(tmp_path / "usage.jsonl")
     assert [r["attempt"] for r in records] == [1, 2, 3]
     assert [r["prompt_id"] for r in records] == [
-        "nontype.heterogeneous_allocation.mixed_ownership.internal_aliasing.variadic",
+        "nontype." + ".".join(DEFAULT_FAMILIES),
         "nontype.repair",
         "nontype.repair",
     ]

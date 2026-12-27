@@ -64,7 +64,13 @@ uses = "stages/nontype"
 timeout_s = 10800
 
 [stages.nontype.config]
-families = ["heterogeneous_allocation", "mixed_ownership", "internal_aliasing", "variadic"]
+families = [
+  "heterogeneous_allocation",
+  "mixed_ownership",
+  "internal_aliasing",
+  "conflicting_accesses",
+  "variadic",
+]
 model = "openrouter/openai/gpt-6.2-sol"
 max_repair_attempts = 2
 
