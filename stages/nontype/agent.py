@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import subprocess
 from pathlib import Path
+
+from sandbox import Sandbox
 
 from proctor.contracts import ModelInfo, PromptUse, StageInput, UsageSummary
 from proctor.llm.types import RequestMetadata, Usage
 from proctor.usage.tracker import UsageTracker
-
-CLI = "@opencode/cli@2.4.2"
 
 
 class OpenCode:
@@ -31,19 +29,6 @@ class OpenCode:
                 item=request.item,
             )
 
-        # Keep v2's database separate from the system OpenCode used by other stages.
-        state = project.parent / "opencode"
-        self.env = os.environ.copy()
-        for area in ("CONFIG", "DATA", "CACHE", "STATE"):
-            self.env[f"XDG_{area}_HOME"] = str(state / area.lower())
-        runtime = state / "runtime"
-        runtime.mkdir(mode=0o700, parents=True)
-        self.env["XDG_RUNTIME_DIR"] = str(runtime)
-        self.env["OPENCODE_DISABLE_AUTOUPDATE"] = "true"
-        self.env.pop("OPENCODE_DB", None)
-        self.env.pop("OPENCODE_CONFIG_DIR", None)
-        self.env["GIT_CEILING_DIRECTORIES"] = str(project.parent)
-
     def summary(self) -> UsageSummary:
         return UsageSummary(
             calls=len(self.steps),
@@ -53,19 +38,15 @@ class OpenCode:
             reasoning_tokens=sum(s.reasoning_tokens or 0 for s in self.steps),
         )
 
-    def run(self, prompt: str, logs: Path) -> str:
+    def run(self, prompt: str, logs: Path, sandbox: Sandbox) -> str:
         purpose = "repair" if self.prompts else "interior_pointer"
         self.prompts.append(PromptUse(f"nontype.{purpose}", 1))
         (logs / "prompt.md").write_text(prompt, encoding="utf-8")
         attachment = self.project / ".nontype-prompt.md"
+        attachment.unlink(missing_ok=True)
         attachment.write_text(prompt, encoding="utf-8")
         command = [
-            "npm",
-            "exec",
-            "--yes",
-            "--prefer-offline",
-            "--",
-            CLI,
+            "opencode",
             "run",
             "--standalone",
             "--auto",
@@ -74,7 +55,7 @@ class OpenCode:
             "--model",
             f"{self.model.provider}/{self.model.model}",
             "-f",
-            str(attachment),
+            attachment.name,
         ]
         if self.session:
             command.extend(["--session", self.session])
@@ -83,13 +64,12 @@ class OpenCode:
         command.append("Follow the attached instructions in this project.")
         trajectory = logs / "trajectory.jsonl"
         with trajectory.open("wb") as out, (logs / "agent.stderr").open("wb") as err:
-            result = subprocess.run(
+            result = sandbox.run(
+                self.project,
                 command,
-                cwd=self.project,
-                env=self.env,
+                provider=self.model.provider,
                 stdout=out,
                 stderr=err,
-                stdin=subprocess.DEVNULL,
             )
         reply, reason = self._read_events(trajectory, prompt)
         if result.returncode:

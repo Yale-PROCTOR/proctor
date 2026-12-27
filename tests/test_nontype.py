@@ -1,5 +1,6 @@
 """Exercise the nontype envelope, with local replacements for external commands."""
 
+import json
 import os
 import subprocess
 import sys
@@ -31,15 +32,52 @@ from pathlib import Path
 
 tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
-case = os.environ["CASE"]
+tools = Path(sys.argv[0]).parent
+case, model = json.loads((tools / "settings.json").read_text())
+if tool == "npm":
+    assert "--package=@opencode/cli@2.4.2" in args and args[-2:] == ["which","opencode2"]
+    print(tools / "opencode2")
+    sys.exit(0)
+if tool == "uv":
+    assert "--frozen" in args and "python" in args
+    print("/usr/bin/python3")
+    print("1.94.1")
+    sys.exit(0)
+if tool == "cargo":
+    assert args[:3] == ["+1.94.1","build","--release"] and "cando_binrunner" in args
+    sys.exit(0)
+assert tool == "bwrap"
+assert "--unshare-all" in args and "--die-with-parent" in args
+assert "UNRELATED_API_KEY" not in os.environ and "OPENCODE_DB" not in os.environ
+assert os.environ["HOME"] == "/home/agent"
+assert "private-key" not in args
+if case == "sandbox_error":
+    sys.exit(1)
+cmd = args.index("--")
+mounts = {args[i+2]:Path(args[i+1]) for i in range(cmd) if args[i] in ("--bind","--ro-bind")}
+writable = {args[i+2] for i in range(cmd) if args[i]=="--bind"}
+assert "/" not in mounts
+for name in ("test_vectors", ".scripts"):
+    assert mounts["/project/"+name].parent.name == "rust"
+os.chdir(mounts["/project"])
+tool, *args = args[cmd+1:]
 source = Path("src/lib.rs")
 oracle = Path("test_vectors/test.json")
-if tool == "npm":
-    assert "@opencode/cli@2.4.2" in args and "--standalone" in args
+if tool == "opencode":
+    assert mounts["/opt/bin/opencode"] == tools / "opencode2"
+    assert "--share-net" in sys.argv and "--cap-add" not in sys.argv
+    assert not Path("AGENTS.md").exists() and not Path(".opencode").exists()
+    assert writable == {"/home/agent", "/project"}
+    state = mounts["/home/agent"] / "private"
+    if "--session" in args:
+        assert state.is_file()
+    else:
+        assert not state.exists()
+        state.touch()
+    assert os.environ.get("OPENROUTER_API_KEY") == ("private-key" if model.startswith("openrouter/") else None)
+    assert "--standalone" in args
     assert args[args.index("--format")+1] == "json"
-    assert args[args.index("--model")+1] == os.environ["EXPECTED_MODEL"]
-    assert "OPENCODE_DB" not in os.environ
-    assert Path(os.environ["XDG_DATA_HOME"]).is_relative_to(Path.cwd().parent)
+    assert args[args.index("--model")+1] == model
     prompt = Path(args[args.index("-f")+1]).read_text()
     if "--session" in args:
         assert args[args.index("--session")+1] == "ses_one"
@@ -47,9 +85,10 @@ if tool == "npm":
     else:
         assert "next: usize" in prompt and "next: *mut u8" in prompt
         if case != "no_target":
-            ref = Path.cwd().parent / "c-reference/main.c"
-            assert str(ref.parent) in prompt
-            ref.write_text("scratch")
+            assert "/c-reference" in prompt and str(Path.cwd().parent) not in prompt
+            assert (mounts["/c-reference"] / "main.c").read_text() == "original"
+        else:
+            assert "/c-reference" not in mounts
     if case == "error":
         print(json.dumps({"type":"error","error":{"message":"no provider"}}))
         sys.exit(0)
@@ -79,6 +118,11 @@ if tool == "npm":
         emit("step_finish", reason="stop", tokens={"input":10,"output":4,
             "cache":{"read":3,"write":1},"reasoning":2})
 else:
+    assert writable == {"/project"}
+    assert "--share-net" not in sys.argv and "OPENROUTER_API_KEY" not in os.environ
+    assert "/c-reference" not in mounts and "/opt/bin/opencode" not in mounts
+    assert "CAP_NET_BIND_SERVICE" in sys.argv
+    assert Path("AGENTS.md").read_text() == "private instructions"
     assert oracle.read_text() == "original"
     assert Path(".scripts/run_tests.sh").read_text() == "run suite"
     assert Path("testinfra.toml").read_text() == 'strategy = "cando2"'
@@ -92,8 +136,11 @@ else:
         Path("target/built").touch()
         if case == "edit":
             Path("Cargo.lock").write_text("resolved")
+        if case == "lock_symlink":
+            Path("Cargo.lock").unlink()
+            Path("Cargo.lock").symlink_to("src/lib.rs")
     elif tool == "uv":
-        assert args[-5:] == ["testinfra","run","--project-dir",str(Path.cwd()),"--json"]
+        assert args[-5:] == ["testinfra","run","--project-dir","/project","--json"]
         assert Path("target/built").exists()
         if case == "malformed":
             print("invalid")
@@ -112,7 +159,11 @@ else:
 def invoke(tmp_path: Path, case: str, **config: object) -> StageOutput:
     tools = tmp_path / "bin"
     tools.mkdir()
-    for name in ("npm", "uv", "cargo"):
+    (tools / "settings.json").write_text(
+        json.dumps([case, config.get("model", DEFAULT_MODEL)])
+    )
+    (tools / "opencode2").touch()
+    for name in ("npm", "uv", "cargo", "bwrap", "rustup"):
         tool = tools / name
         tool.write_text(f"#!{sys.executable}\n{TOOL}")
         tool.chmod(0o755)
@@ -126,6 +177,8 @@ def invoke(tmp_path: Path, case: str, **config: object) -> StageOutput:
         "Cargo.toml": "[workspace]",
         "Cargo.lock": "lock",
         "target/stale": "stale",
+        "AGENTS.md": "private instructions",
+        ".opencode/plugin/example.js": "private plugin",
     }.items():
         (project / name).parent.mkdir(parents=True, exist_ok=True)
         (project / name).write_text(contents)
@@ -155,9 +208,9 @@ def invoke(tmp_path: Path, case: str, **config: object) -> StageOutput:
         env={
             **os.environ,
             "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
-            "CASE": case,
+            "OPENROUTER_API_KEY": "private-key",
+            "UNRELATED_API_KEY": "other-key",
             "OPENCODE_DB": "shared",
-            "EXPECTED_MODEL": str(config.get("model", DEFAULT_MODEL)),
         },
         capture_output=True,
         text=True,
@@ -252,6 +305,8 @@ def test_repair_stops_at_the_configured_limit(tmp_path: Path) -> None:
         "exit",
         "empty",
         "incomplete",
+        "sandbox_error",
+        "lock_symlink",
     ],
 )
 def test_failed_candidates_are_never_published(tmp_path: Path, case: str) -> None:

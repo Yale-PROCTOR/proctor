@@ -12,13 +12,13 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from agent import CLI, OpenCode
+from agent import OpenCode
+from sandbox import CLI, PROJECT, REFERENCE, TESTINFRA, Sandbox
 
 from proctor.contracts import OutputDestinations, StageInput, StageManifest, StageOutput
 
 HERE = Path(__file__).resolve().parent
 MANIFEST = StageManifest.load(HERE)
-TESTINFRA = HERE.parent / "test-infrastructure"
 
 
 def settings(values: dict[str, Any]) -> dict[str, Any]:
@@ -40,18 +40,32 @@ def settings(values: dict[str, Any]) -> dict[str, Any]:
     return config
 
 
-def copy_project(source: Path, dest: Path) -> None:
+def copy_project(source: Path, dest: Path, *, for_agent: bool = False) -> None:
+    # Keep repository instructions and plugins out of the experiment, even
+    # if the supplied project is itself an OpenCode workspace.
+    excluded = (
+        {
+            ".opencode",
+            ".claude",
+            "AGENTS.md",
+            "CLAUDE.md",
+            "opencode.json",
+            "opencode.jsonc",
+        }
+        if for_agent
+        else set()
+    )
     shutil.copytree(
         source,
         dest,
         ignore=lambda root, names: (
-            {".git", "target"} if Path(root) == source else set()
+            excluded | ({".git", "target"} if Path(root) == source else set())
         ),
     )
 
 
 def prepare_agent(source: Path, c_project: Path | None, project: Path) -> str:
-    copy_project(source, project)
+    copy_project(source, project, for_agent=True)
     external = {"*": "deny"}
     prompt = (HERE / "interior_pointer.md").read_text(encoding="utf-8")
     if c_project is not None:
@@ -61,9 +75,8 @@ def prepare_agent(source: Path, c_project: Path | None, project: Path) -> str:
         else:
             with tarfile.open(c_project) as archive:
                 archive.extractall(reference, filter="data")
-        prompt += f"\nRead-only C source reference at {reference}.\n"
-        external[str(reference)] = external[f"{reference}/**"] = "allow"
-    external[str(TESTINFRA)] = external[f"{TESTINFRA}/**"] = "allow"
+        prompt += f"\nRead-only C source reference at {REFERENCE}.\n"
+        external[REFERENCE] = external[f"{REFERENCE}/**"] = "allow"
     permissions = {"*": "allow", "task": "deny", "external_directory": external}
     (project / "opencode.json").write_text(
         json.dumps({"permission": permissions}), encoding="utf-8"
@@ -84,7 +97,7 @@ def sources(project: Path) -> dict[Path, str]:
         for name in files:
             if name.endswith(".rs") or name in {"Cargo.toml", "Cargo.lock"}:
                 path = root / name
-                if path.is_symlink():
+                if path.is_symlink() or not path.is_file():
                     raise ValueError(f"Expected a regular source file at {path}")
                 result[path.relative_to(project)] = path.read_bytes().decode()
     return result
@@ -123,17 +136,20 @@ def materialize(
             (dest / path).unlink()
 
 
-def validate(project: Path, logs: Path, attempt: dict[str, Any]) -> str | None:
+def validate(
+    project: Path, logs: Path, attempt: dict[str, Any], sandbox: Sandbox
+) -> str | None:
     build_log = logs / "build.log"
     with build_log.open("wb") as out:
-        build = subprocess.run(
-            ["cargo", "build"], cwd=project, stdout=out, stderr=subprocess.STDOUT
+        build = sandbox.run(
+            project, ["cargo", "build"], stdout=out, stderr=subprocess.STDOUT
         )
     attempt["build_exit"] = build.returncode
     if build.returncode:
         return "Cargo build failed.\n" + build_log.read_text(errors="replace")[-12000:]
 
-    suite = subprocess.run(
+    suite = sandbox.run(
+        project,
         [
             "uv",
             "run",
@@ -142,10 +158,9 @@ def validate(project: Path, logs: Path, attempt: dict[str, Any]) -> str | None:
             "testinfra",
             "run",
             "--project-dir",
-            str(project),
+            PROJECT,
             "--json",
         ],
-        cwd=project,
         capture_output=True,
     )
     (logs / "tests.json").write_bytes(suite.stdout)
@@ -206,6 +221,7 @@ def transform(
         raise ValueError("Missing testinfra.toml. Run test_setup before nontype.")
     original = sources(source)
     prompt = prepare_agent(source, request.inputs.c_project, agent.project)
+    sandbox = Sandbox(work, source)
     for index in range(config["max_repair_attempts"] + 1):
         folder = logs / f"attempt-{index}"
         folder.mkdir()
@@ -215,7 +231,7 @@ def transform(
         }
         attempts.append(attempt)
         try:
-            reply = agent.run(prompt, folder)
+            reply = agent.run(prompt, folder, sandbox)
         finally:
             edited = sources(agent.project)
             changed = changes(original, edited, folder / "source.diff")
@@ -226,9 +242,11 @@ def transform(
             )
         candidate = work / f"candidate-{index}"
         materialize(source, candidate, edited, changed)
-        failure = validate(candidate, folder, attempt)
+        failure = validate(candidate, folder, attempt, sandbox)
         if failure is None:
             lock = Path("Cargo.lock")
+            if (candidate / lock).is_symlink():
+                raise ValueError("Validation produced a symlink for Cargo.lock")
             if changed and (candidate / lock).is_file():
                 resolved = (candidate / lock).read_bytes().decode()
                 if edited.get(lock) != resolved:
