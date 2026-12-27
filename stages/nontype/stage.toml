@@ -1,0 +1,15 @@
+id = "nontype"
+version = "0.1.0"
+description = "Recover stored interior pointers as positions before Crat's type-directed rewrites."
+exec = ["uv", "run", "--project", "../..", "python3", "main.py"]
+
+[requires]
+rust_project = "required"
+c_project = "optional"
+
+[produces]
+rust_project = true
+
+[config]
+model = { type = "string", default = "openrouter/openai/gpt-6.2-sol", doc = "OpenCode provider/model identifier" }
+max_repair_attempts = { type = "integer", default = 2, doc = "Additional invocations after a failed build or test, zero disables repair" }

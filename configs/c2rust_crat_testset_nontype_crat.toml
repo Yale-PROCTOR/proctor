@@ -1,0 +1,98 @@
+[run]
+provides = ["c_project"]
+
+[bench.layout]
+c_project = "."
+
+[testing]
+after_each_stage = false
+
+[pipeline]
+order = [
+  "c2rust",
+  "crat",
+  "test_setup",
+  "nontype",
+  "crat_final",
+  "test_run",
+]
+
+[stages.c2rust]
+uses = "stages/c2rust-adapter"
+timeout_s = 600
+
+[stages.c2rust.config]
+skip_executable_exports = true
+
+[stages.crat]
+uses = "stages/crat-adapter"
+timeout_s = 600
+
+[stages.crat.config]
+passes = [
+  "expand",
+  "extern",
+  "preprocess",
+  "simpl",
+  "unsafe",
+  "unexpand",
+  "split",
+  "bin",
+]
+
+[stages.crat.config.pass_args]
+simpl = ["--simpl-keep-initializers"]
+unsafe = [
+  "--unsafe-remove-unused",
+  "--unsafe-remove-no-mangle",
+  "--unsafe-replace-pub",
+  "--unsafe-remove-extern-c",
+  "--unsafe-keep-binding-names",
+]
+
+[stages.test_setup]
+uses = "stages/test-setup"
+timeout_s = 600
+
+[stages.test_setup.config]
+strategy = "cando2"
+vectors = "test_vectors"
+rustflags = ["-Zon-broken-pipe=inherit"]
+
+[stages.nontype]
+uses = "stages/nontype"
+timeout_s = 10800
+
+[stages.nontype.config]
+model = "openrouter/openai/gpt-6.2-sol"
+max_repair_attempts = 2
+
+[stages.crat_final]
+uses = "stages/crat-adapter"
+timeout_s = 600
+
+[stages.crat_final.config]
+passes = [
+  "expand",
+  "preprocess",
+  "union",
+  "pointer",
+  "io",
+  "libc",
+  "static",
+  "simpl",
+  "unsafe",
+  "unexpand",
+  "split",
+  "bin",
+]
+
+[stages.test_run]
+uses = "stages/test-infrastructure"
+timeout_s = 600
+
+[stages.test_run.config]
+command = "run"
+strategy = "cando2"
+collect_coverage = false
+complete_vectors = false

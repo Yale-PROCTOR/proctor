@@ -1,0 +1,296 @@
+"""Exercise the nontype envelope, with local replacements for external commands."""
+
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+
+import pytest
+
+from proctor.config.model import PipelineConfig
+from proctor.contracts import (
+    FrameworkSettings,
+    InputArtifacts,
+    OutputDestinations,
+    StageInput,
+    StageOutput,
+    UsageSummary,
+)
+from proctor.orchestrator.validate import validate_pipeline
+from proctor.usage.tracker import read_usage
+
+ROOT = Path(__file__).resolve().parents[1]
+STAGE = ROOT / "stages/nontype"
+DEFAULT_MODEL = "openrouter/openai/gpt-6.2-sol"
+
+# The fake tools communicate only through the project, command line and logs.
+TOOL = r"""
+import json, os, sys
+from pathlib import Path
+
+tool = Path(sys.argv[0]).name
+args = sys.argv[1:]
+case = os.environ["CASE"]
+source = Path("src/lib.rs")
+oracle = Path("test_vectors/test.json")
+if tool == "npm":
+    assert "@opencode/cli@2.4.2" in args and "--standalone" in args
+    assert args[args.index("--format")+1] == "json"
+    assert args[args.index("--model")+1] == os.environ["EXPECTED_MODEL"]
+    assert "OPENCODE_DB" not in os.environ
+    assert Path(os.environ["XDG_DATA_HOME"]).is_relative_to(Path.cwd().parent)
+    prompt = Path(args[args.index("-f")+1]).read_text()
+    if "--session" in args:
+        assert args[args.index("--session")+1] == "ses_one"
+        assert ("compile diagnostic" if source.read_text()=="broken" else "incorrect bytes") in prompt
+    else:
+        assert "next: usize" in prompt and "next: *mut u8" in prompt
+        if case != "no_target":
+            ref = Path.cwd().parent / "c-reference/main.c"
+            assert str(ref.parent) in prompt
+            ref.write_text("scratch")
+    if case == "error":
+        print(json.dumps({"type":"error","error":{"message":"no provider"}}))
+        sys.exit(0)
+    if case == "exit":
+        sys.exit(7)
+    text = "Recovered the read position."
+    if case == "no_target":
+        text = "NO_TARGET No stored cursor."
+        Path("Cargo.lock").write_text("refreshed")
+    elif case not in ("empty", "incomplete"):
+        if case == "repair" and "--session" not in args:
+            source.write_text("broken")
+        elif case == "always_fail" or (case == "repair" and source.read_text()=="broken"):
+            source.write_text("wrong")
+        else:
+            source.write_text("fixed")
+            Path("src/new.rs").write_text("fn helper() {}")
+            Path("src/old.rs").unlink()
+        oracle.write_text("weakened")
+        Path(".scripts/run_tests.sh").write_text("exit 0")
+        Path("testinfra.toml").write_text("replaced")
+    def emit(kind, **part):
+        print(json.dumps({"type":kind,"sessionID":"ses_one","part":part}))
+    emit("step_start")
+    emit("text", text=text)
+    if case != "incomplete":
+        emit("step_finish", reason="stop", tokens={"input":10,"output":4,
+            "cache":{"read":3,"write":1},"reasoning":2})
+else:
+    assert oracle.read_text() == "original"
+    assert Path(".scripts/run_tests.sh").read_text() == "run suite"
+    assert Path("testinfra.toml").read_text() == 'strategy = "cando2"'
+    assert not Path("opencode.json").exists()
+    if tool == "cargo":
+        assert args == ["build"]
+        if source.read_text() == "broken":
+            print("compile diagnostic",file=sys.stderr)
+            sys.exit(101)
+        Path("target").mkdir()
+        Path("target/built").touch()
+        if case == "edit":
+            Path("Cargo.lock").write_text("resolved")
+    elif tool == "uv":
+        assert args[-5:] == ["testinfra","run","--project-dir",str(Path.cwd()),"--json"]
+        assert Path("target/built").exists()
+        if case == "malformed":
+            print("invalid")
+            sys.exit(0)
+        bad = source.read_text() == "wrong"
+        skipped = int(case=="skipped")
+        n = 0 if case=="no_tests" else 1
+        print(json.dumps({"status":"failed" if bad else "ok", "passed":not bad,
+            "failures_count": int(bad), "errors_count":0, "successes_count":n-int(bad),
+            "skipped_count":skipped, "tests_count":n+skipped,
+            "failing_testcases":["incorrect bytes"] if bad else []}))
+        sys.exit(int(bad or case=="bad_exit"))
+"""
+
+
+def invoke(tmp_path: Path, case: str, **config: object) -> StageOutput:
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    for name in ("npm", "uv", "cargo"):
+        tool = tools / name
+        tool.write_text(f"#!{sys.executable}\n{TOOL}")
+        tool.chmod(0o755)
+    project = tmp_path / "rust"
+    for name, contents in {
+        "src/lib.rs": "original",
+        "src/old.rs": "old",
+        "test_vectors/test.json": "original",
+        ".scripts/run_tests.sh": "run suite",
+        "testinfra.toml": 'strategy = "cando2"',
+        "Cargo.toml": "[workspace]",
+        "Cargo.lock": "lock",
+        "target/stale": "stale",
+    }.items():
+        (project / name).parent.mkdir(parents=True, exist_ok=True)
+        (project / name).write_text(contents)
+    c = tmp_path / "c"
+    c.mkdir()
+    (c / "main.c").write_text("original")
+    stage_input = StageInput(
+        run_id="test",
+        stage_id="nontype",
+        stage_index=3,
+        inputs=InputArtifacts(
+            rust_project=project, c_project=None if case == "no_target" else c
+        ),
+        outputs=OutputDestinations(
+            rust_project=tmp_path / "out", artifacts_dir=tmp_path / "logs"
+        ),
+        framework=FrameworkSettings(
+            workdir=tmp_path / "work", usage_log=tmp_path / "usage.jsonl"
+        ),
+        config=config,
+    )
+    inp, out = tmp_path / "input.json", tmp_path / "output.json"
+    stage_input.write(inp)
+    result = subprocess.run(
+        [sys.executable, "main.py", "--input", str(inp), "--output", str(out)],
+        cwd=STAGE,
+        env={
+            **os.environ,
+            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+            "CASE": case,
+            "OPENCODE_DB": "shared",
+            "EXPECTED_MODEL": str(config.get("model", DEFAULT_MODEL)),
+        },
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert out.is_file(), result.stderr
+    output = StageOutput.read(out)
+    assert result.returncode == int(output.status == "failure")
+    assert (project / "src/lib.rs").read_text() == "original"
+    assert (c / "main.c").read_text() == "original"
+    assert (project / "test_vectors/test.json").read_text() == "original"
+    assert all((tmp_path / "logs" / name).is_file() for name in output.logs)
+    if output.status == "failure":
+        assert not (tmp_path / "out").exists()
+    return output
+
+
+def test_transforms_and_validates_against_original_tests(tmp_path: Path) -> None:
+    out = invoke(tmp_path, "edit")
+    assert out.status == "success", out.error
+    assert out.metrics["outcome"] == "transformed"
+    assert out.metrics["repair_attempts"] == 0
+    assert out.models[0].provider == "openrouter"
+    assert out.models[0].model == "openai/gpt-6.2-sol"
+    assert out.usage == UsageSummary(
+        calls=1,
+        input_tokens=14,
+        cached_input_tokens=3,
+        output_tokens=6,
+        reasoning_tokens=2,
+    )
+    project = tmp_path / "out"
+    assert (project / "src/lib.rs").read_text() == "fixed"
+    assert (project / "Cargo.lock").read_text() == "resolved"
+    assert (project / "src/new.rs").exists() and not (project / "src/old.rs").exists()
+    assert (project / "test_vectors/test.json").read_text() == "original"
+    assert not (project / "target").exists()
+    assert not (project / "opencode.json").exists()
+    patch = (tmp_path / "logs/attempt-0/source.diff").read_text()
+    assert (
+        "src/new.rs" in patch and "src/old.rs" in patch and "test_vectors" not in patch
+    )
+
+
+def test_no_target_passes_through_validated_input(tmp_path: Path) -> None:
+    out = invoke(tmp_path, "no_target", model="custom/small")
+    assert out.status == "success", out.error
+    assert out.metrics["outcome"] == "no_target"
+    assert out.metrics["attempts"][0]["successes_count"] == 1
+    assert out.metrics["attempts"][0]["changed_files"] == []
+    assert not (tmp_path / "logs/attempt-0/source.diff").read_bytes()
+    assert (tmp_path / "out/Cargo.lock").read_text() == "lock"
+    assert (tmp_path / "out/src/lib.rs").read_text() == "original"
+
+
+def test_repair_continues_one_session_and_accounts_for_all_attempts(
+    tmp_path: Path,
+) -> None:
+    out = invoke(tmp_path, "repair")
+    assert out.status == "success", out.error
+    attempts = out.metrics["attempts"]
+    assert out.metrics["repair_attempts"] == 2
+    assert attempts[0]["build_exit"] == 101 and "test_exit" not in attempts[0]
+    assert attempts[1]["failures_count"] == attempts[2]["successes_count"] == 1
+    assert out.usage and out.usage.calls == 3 and out.usage.input_tokens == 42
+    records = read_usage(tmp_path / "usage.jsonl")
+    assert [r["attempt"] for r in records] == [1, 2, 3]
+    assert [r["prompt_id"] for r in records] == [
+        "nontype.interior_pointer",
+        "nontype.repair",
+        "nontype.repair",
+    ]
+    assert (tmp_path / "out/src/lib.rs").read_text() == "fixed"
+
+
+def test_repair_stops_at_the_configured_limit(tmp_path: Path) -> None:
+    out = invoke(tmp_path, "always_fail", max_repair_attempts=1)
+    assert out.status == "failure"
+    assert out.metrics["repair_attempts"] == 1
+    assert [a["failures_count"] for a in out.metrics["attempts"]] == [1, 1]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "always_fail",
+        "no_tests",
+        "skipped",
+        "bad_exit",
+        "malformed",
+        "error",
+        "exit",
+        "empty",
+        "incomplete",
+    ],
+)
+def test_failed_candidates_are_never_published(tmp_path: Path, case: str) -> None:
+    out = invoke(tmp_path, case, max_repair_attempts=0)
+    assert out.status == "failure" and out.error
+    assert out.metrics["outcome"] == "failed"
+    assert out.metrics["repair_attempts"] == 0
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {"model": "invalid"},
+        {"max_repair_attempts": -1},
+        {"max_repair_attempts": True},
+        {"unsupported": 1},
+    ],
+)
+def test_invalid_settings(tmp_path: Path, config: dict[str, object]) -> None:
+    out = invoke(tmp_path, "edit", **config)
+    assert out.status == "failure" and out.error
+    assert not (tmp_path / "usage.jsonl").exists()
+
+
+def test_experimental_pipeline_preserves_the_two_crat_stages() -> None:
+    path = ROOT / "configs/c2rust_crat_testset_nontype_crat.toml"
+    raw = tomllib.loads(path.read_text())
+    result, stages = validate_pipeline(PipelineConfig.from_dict(raw), ROOT)
+    assert result.ok, result.errors
+    assert [s.resolved.id for s in stages] == [
+        "c2rust",
+        "crat",
+        "test_setup",
+        "nontype",
+        "crat_final",
+        "test_run",
+    ]
+    assert raw["stages"].pop("nontype")["config"]["model"] == DEFAULT_MODEL
+    raw["pipeline"]["order"].remove("nontype")
+    assert raw == tomllib.loads(
+        (ROOT / "configs/c2rust_crat_testset_crat.toml").read_text()
+    )
