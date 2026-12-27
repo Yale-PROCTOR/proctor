@@ -27,7 +27,7 @@ DEFAULT_MODEL = "openrouter/openai/gpt-6.2-sol"
 DEFAULT_FAMILIES = [
     "heterogeneous_allocation",
     "mixed_ownership",
-    "interior_pointer",
+    "internal_aliasing",
     "variadic",
 ]
 
@@ -247,7 +247,8 @@ def test_transforms_and_validates_against_original_tests(tmp_path: Path) -> None
     assert "p.cast::<usize>().sub(1)" in prompt and "struct Batch" in prompt
     assert "p != local.as_mut_ptr()" in prompt and "&mut local[..n]" in prompt
     assert "if take" in prompt and "Input::Owned(bytes) => bytes" in prompt
-    assert "next: *mut u8" in prompt and "next: usize" in prompt
+    assert "next: *mut u8" in prompt and "r.next += 1" in prompt
+    assert "next: *mut Node" in prompt and "nodes[a].next = b" in prompt
     assert "args.arg::<i32>()" in prompt and "total(&[x, y])" in prompt
     assert 'proctor-libc = "0.4.0"' in prompt
     assert "use proctor_libc::{fprintf, Argument}" in prompt
@@ -282,21 +283,23 @@ def test_selects_one_family_for_the_session(tmp_path: Path, family: str) -> None
     prompt = (tmp_path / "logs/attempt-0/prompt.md").read_text()
     assert ("struct Batch" in prompt) == (family == "heterogeneous_allocation")
     assert ("enum Input" in prompt) == (family == "mixed_ownership")
-    assert ("next: usize" in prompt) == (family == "interior_pointer")
+    assert ("struct Reader" in prompt) == (family == "internal_aliasing")
+    assert ("struct Node" in prompt) == (family == "internal_aliasing")
     assert ("proctor_libc" in prompt) == (family == "variadic")
     assert len(read_usage(tmp_path / "usage.jsonl")) == 1
 
 
 def test_selected_families_share_one_prompt_in_configured_order(tmp_path: Path) -> None:
-    families = ["interior_pointer", "mixed_ownership", "heterogeneous_allocation"]
+    families = ["internal_aliasing", "mixed_ownership", "heterogeneous_allocation"]
     out = invoke(tmp_path, "edit", families=families)
     assert out.status == "success", out.error
     assert [p.id for p in out.prompts] == [
-        "nontype.interior_pointer.mixed_ownership.heterogeneous_allocation"
+        "nontype.internal_aliasing.mixed_ownership.heterogeneous_allocation"
     ]
     prompt = (tmp_path / "logs/attempt-0/prompt.md").read_text()
     assert (
-        prompt.index("next: usize")
+        prompt.index("struct Reader")
+        < prompt.index("struct Node")
         < prompt.index("enum Input")
         < prompt.index("struct Batch")
     )
@@ -327,7 +330,7 @@ def test_repair_continues_one_session_and_accounts_for_all_attempts(
     records = read_usage(tmp_path / "usage.jsonl")
     assert [r["attempt"] for r in records] == [1, 2, 3]
     assert [r["prompt_id"] for r in records] == [
-        "nontype.heterogeneous_allocation.mixed_ownership.interior_pointer.variadic",
+        "nontype.heterogeneous_allocation.mixed_ownership.internal_aliasing.variadic",
         "nontype.repair",
         "nontype.repair",
     ]
@@ -386,6 +389,7 @@ def test_failed_candidates_are_never_published(tmp_path: Path, case: str) -> Non
         {"families": []},
         {"families": "variadic"},
         {"families": ["unknown"]},
+        {"families": ["interior_pointer"]},
         {"families": [["variadic"]]},
         {"families": ["variadic", "variadic"]},
         {"unsupported": 1},
