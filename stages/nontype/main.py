@@ -153,6 +153,41 @@ def materialize(
             (dest / path).unlink()
 
 
+def check_restricted_types(
+    project: Path, logs: Path, attempt: dict[str, Any], sandbox: Sandbox
+) -> str | None:
+    result = sandbox.run(
+        project, ["crat-finder", "restricted-types", PROJECT], capture_output=True
+    )
+    (logs / "restricted-types.json").write_bytes(result.stdout)
+    (logs / "restricted-types.stderr").write_bytes(result.stderr)
+    attempt["restricted_types_exit"] = result.returncode
+    if result.returncode:
+        raise RuntimeError(
+            f"Restricted type checker failed. See {logs.name}/restricted-types.stderr"
+        )
+    try:
+        findings = json.loads(result.stdout)
+        if not isinstance(findings, list):
+            raise ValueError("expected a list")
+        locations = [
+            f"{hit['file']}:{hit['line']}:{hit['col']}: {hit['type']}"
+            for hit in findings
+        ]
+    except (ValueError, TypeError, KeyError) as exc:
+        raise RuntimeError(
+            f"Invalid checker result. See {logs.name}/restricted-types.json"
+        ) from exc
+    attempt["restricted_types_count"] = len(locations)
+    if locations:
+        return (
+            "The project uses restricted types. Remove all uses of NonNull and "
+            "MaybeUninit. Prefer ordinary ownership, initialized storage and Option "
+            "where appropriate.\n" + "\n".join(locations)[:12000]
+        )
+    return None
+
+
 def validate(
     project: Path, logs: Path, attempt: dict[str, Any], sandbox: Sandbox
 ) -> str | None:
@@ -164,6 +199,8 @@ def validate(
     attempt["build_exit"] = build.returncode
     if build.returncode:
         return "Cargo build failed.\n" + build_log.read_text(errors="replace")[-12000:]
+    if failure := check_restricted_types(project, logs, attempt, sandbox):
+        return failure
 
     suite = sandbox.run(
         project,
@@ -282,7 +319,8 @@ def transform(
 Keep the requested transformations and original behavior. Edit only the
 working Rust project. Preserve the supplied tests, fixtures and runner. The independent
 check used a disposable copy of your sources. Correct the issue in your
-working files. The stage will build and test a fresh copy again.
+working files. The stage will build, check for restricted types and test
+a fresh copy again.
 
 {failure}
 """

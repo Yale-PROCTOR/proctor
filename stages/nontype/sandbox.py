@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 CLI = "@opencode/cli@2.4.2"
+CRAT = Path(__file__).resolve().parents[1] / "crat"
 TESTINFRA = Path(__file__).resolve().parents[1] / "test-infrastructure"
 CANDO = TESTINFRA / "src/test_infrastructure/cando2/resources/cando2"
 PROJECT = "/project"
@@ -82,6 +83,14 @@ class Sandbox:
             cwd=CANDO,
             check=True,
         )
+        subprocess.run(
+            ["cargo", "build", "--release", "--locked", "--bin", "crat-finder"],
+            cwd=CRAT,
+            check=True,
+        )
+        self.sysroot = subprocess.check_output(
+            ["rustc", "--print", "sysroot"], cwd=CRAT, text=True
+        ).strip()
 
     def run(
         self,
@@ -208,6 +217,10 @@ class Sandbox:
                 ]
             )
             env["CARGO_NET_OFFLINE"] = "true"
+            if command[0] == "crat-finder":
+                readonly(CRAT / "target/release/crat-finder", "/opt/bin/crat-finder")
+                env["SYSROOT"] = self.sysroot
+                env["LD_LIBRARY_PATH"] = f"{self.sysroot}/lib"
         return subprocess.run(
             [*args, "--", *command], env=env, stdin=subprocess.DEVNULL, **kwargs
         )

@@ -13,9 +13,13 @@ tests, harness, expected outputs and project metadata intact. Never bypass
 checks or change behavior to match a particular test input. Avoid unrelated
 cleanup. Later compiler passes handle ordinary pointer and library calls.
 
+Do not use `NonNull` or `MaybeUninit`. Prefer ordinary ownership,
+initialized storage and `Option` where appropriate.
+
 Use `cargo check` or `bash .scripts/run_tests.sh --json` when helpful.
-The stage will independently build and run the full supplied suite on the
-combined result. Do not run the subsequent translation stages.
+The stage will independently build the project, check for restricted
+types and run the full supplied suite. Do not run the subsequent
+translation stages.
 
 Briefly report what you found for each family, the invariants you kept
 and any unresolved cases. Only if **none** of the requested families has an

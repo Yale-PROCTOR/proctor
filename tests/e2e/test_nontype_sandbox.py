@@ -38,6 +38,7 @@ def test_nontype_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         test -z "$UNRELATED_API_KEY"
         test ! -f "{tmp_path}/AGENTS.md"
         test ! -f "{STAGE}/main.py"
+        test ! -e /opt/bin/crat-finder
         test -f test_vectors/oracle
         test ! -w test_vectors/oracle
     """

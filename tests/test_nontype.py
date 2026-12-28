@@ -50,7 +50,14 @@ if tool == "uv":
     print("1.94.1")
     sys.exit(0)
 if tool == "cargo":
-    assert args[:3] == ["+1.94.1","build","--release"] and "cando_binrunner" in args
+    if Path.cwd().name == "crat":
+        assert args == ["build","--release","--locked","--bin","crat-finder"]
+    else:
+        assert args[:3] == ["+1.94.1","build","--release"] and "cando_binrunner" in args
+    sys.exit(0)
+if tool == "rustc":
+    assert args == ["--print","sysroot"] and Path.cwd().name == "crat"
+    print("/fake/sysroot")
     sys.exit(0)
 assert tool == "bwrap"
 assert "--unshare-all" in args and "--die-with-parent" in args
@@ -67,6 +74,7 @@ for name in ("test_vectors", ".scripts"):
     assert mounts["/project/"+name].parent.name == "rust"
 os.chdir(mounts["/project"])
 tool, *args = args[cmd+1:]
+assert ("/opt/bin/crat-finder" in mounts) == (tool == "crat-finder")
 source = Path("src/lib.rs")
 oracle = Path("test_vectors/test.json")
 if tool == "opencode":
@@ -87,9 +95,14 @@ if tool == "opencode":
     prompt = Path(args[args.index("-f")+1]).read_text()
     if "--session" in args:
         assert args[args.index("--session")+1] == "ses_one"
-        assert ("compile diagnostic" if source.read_text()=="broken" else "incorrect bytes") in prompt
+        if source.read_text() == "restricted":
+            assert "src/lib.rs:4:7: NonNull" in prompt
+            assert "src/helper.rs:9:2: MaybeUninit" in prompt
+        else:
+            assert ("compile diagnostic" if source.read_text()=="broken" else "incorrect bytes") in prompt
     else:
         assert prompt.count("NO_TARGET") == 1
+        assert "Do not use `NonNull` or `MaybeUninit`." in prompt
         assert "{sections}" not in prompt
         if case != "no_target":
             assert "/c-reference" in prompt and str(Path.cwd().parent) not in prompt
@@ -102,11 +115,13 @@ if tool == "opencode":
     if case == "exit":
         sys.exit(7)
     text = "Recovered the read position."
-    if case == "no_target":
+    if case in ("no_target", "restricted_input"):
         text = "NO_TARGET No applicable transformations."
         Path("Cargo.lock").write_text("refreshed")
     elif case not in ("empty", "incomplete"):
-        if case == "repair" and "--session" not in args:
+        if case == "restricted" and "--session" not in args:
+            source.write_text("restricted")
+        elif case == "repair" and "--session" not in args:
             source.write_text("broken")
         elif case == "always_fail" or (case == "repair" and source.read_text()=="broken"):
             source.write_text("wrong")
@@ -146,9 +161,28 @@ else:
         if case == "lock_symlink":
             Path("Cargo.lock").unlink()
             Path("Cargo.lock").symlink_to("src/lib.rs")
+    elif tool == "crat-finder":
+        assert args == ["restricted-types", "/project"]
+        assert mounts["/opt/bin/crat-finder"].parts[-3:] == ("target","release","crat-finder")
+        assert os.environ["LD_LIBRARY_PATH"] == "/fake/sysroot/lib"
+        assert os.environ["SYSROOT"] == "/fake/sysroot"
+        assert Path("target/built").exists()
+        if case == "checker_error":
+            print("checker failed", file=sys.stderr)
+            sys.exit(2)
+        if case == "checker_malformed":
+            print("{}")
+        elif source.read_text() == "restricted" or case == "restricted_input":
+            print(json.dumps([
+                {"file":"src/lib.rs","line":4,"col":7,"type":"NonNull"},
+                {"file":"src/helper.rs","line":9,"col":2,"type":"MaybeUninit"},
+            ]))
+        else:
+            Path("target/checked").touch()
+            print("[]")
     elif tool == "uv":
         assert args[-5:] == ["testinfra","run","--project-dir","/project","--json"]
-        assert Path("target/built").exists()
+        assert Path("target/checked").exists()
         if case == "malformed":
             print("invalid")
             sys.exit(0)
@@ -170,7 +204,7 @@ def invoke(tmp_path: Path, case: str, **config: object) -> StageOutput:
         json.dumps([case, config.get("model", DEFAULT_MODEL)])
     )
     (tools / "opencode2").touch()
-    for name in ("npm", "uv", "cargo", "bwrap", "rustup"):
+    for name in ("npm", "uv", "cargo", "rustc", "bwrap", "rustup"):
         tool = tools / name
         tool.write_text(f"#!{sys.executable}\n{TOOL}")
         tool.chmod(0o755)
@@ -318,6 +352,7 @@ def test_no_target_passes_through_validated_input(tmp_path: Path) -> None:
     assert out.status == "success", out.error
     assert out.metrics["outcome"] == "no_target"
     assert out.metrics["attempts"][0]["successes_count"] == 1
+    assert out.metrics["attempts"][0]["restricted_types_count"] == 0
     assert out.metrics["attempts"][0]["changed_files"] == []
     assert not (tmp_path / "logs/attempt-0/source.diff").read_bytes()
     assert (tmp_path / "out/Cargo.lock").read_text() == "lock"
@@ -332,6 +367,7 @@ def test_repair_continues_one_session_and_accounts_for_all_attempts(
     attempts = out.metrics["attempts"]
     assert out.metrics["repair_attempts"] == 2
     assert attempts[0]["build_exit"] == 101 and "test_exit" not in attempts[0]
+    assert "restricted_types_exit" not in attempts[0]
     assert attempts[1]["failures_count"] == attempts[2]["successes_count"] == 1
     assert out.usage and out.usage.calls == 3 and out.usage.input_tokens == 42
     records = read_usage(tmp_path / "usage.jsonl")
@@ -342,6 +378,35 @@ def test_repair_continues_one_session_and_accounts_for_all_attempts(
         "nontype.repair",
     ]
     assert (tmp_path / "out/src/lib.rs").read_text() == "fixed"
+
+
+def test_restricted_types_are_repaired_before_testing(tmp_path: Path) -> None:
+    out = invoke(tmp_path, "restricted", max_repair_attempts=1)
+    assert out.status == "success", out.error
+    first, repaired = out.metrics["attempts"]
+    assert first["build_exit"] == first["restricted_types_exit"] == 0
+    assert first["restricted_types_count"] == 2 and "test_exit" not in first
+    assert "attempt-0/restricted-types.json" in out.logs
+    assert "attempt-0/tests.json" not in out.logs
+    assert repaired["restricted_types_count"] == repaired["test_exit"] == 0
+    assert out.prompts[1].id == "nontype.repair"
+    assert (tmp_path / "out/src/lib.rs").read_text() == "fixed"
+
+
+@pytest.mark.parametrize("case", ["checker_error", "checker_malformed"])
+def test_checker_failure_stops_without_agent_repair(tmp_path: Path, case: str) -> None:
+    out = invoke(tmp_path, case)
+    assert out.status == "failure" and "checker" in str(out.error)
+    assert "attempt-0/restricted-types.stderr" in out.logs
+    assert out.metrics["repair_attempts"] == 0
+    assert "test_exit" not in out.metrics["attempts"][0]
+
+
+def test_no_target_cannot_bypass_restricted_types(tmp_path: Path) -> None:
+    out = invoke(tmp_path, "restricted_input")
+    assert out.status == "failure" and "restricted types" in str(out.error)
+    assert out.metrics["attempts"][0]["changed_files"] == []
+    assert "test_exit" not in out.metrics["attempts"][0]
 
 
 def test_variadic_repair_keeps_the_original_scope(tmp_path: Path) -> None:
@@ -368,6 +433,7 @@ def test_repair_stops_at_the_configured_limit(tmp_path: Path) -> None:
     "case",
     [
         "always_fail",
+        "restricted",
         "no_tests",
         "skipped",
         "bad_exit",

@@ -43,7 +43,7 @@ class OpenCode:
 
     def run(self, prompt: str, logs: Path, sandbox: Sandbox) -> str:
         purpose = "repair" if self.prompts else self.transformation
-        self.prompts.append(PromptUse(f"nontype.{purpose}", 2))
+        self.prompts.append(PromptUse(f"nontype.{purpose}", 3))
         (logs / "prompt.md").write_text(prompt, encoding="utf-8")
         attachment = self.project / ".nontype-prompt.md"
         attachment.unlink(missing_ok=True)
