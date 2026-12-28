@@ -8,6 +8,7 @@ from pathlib import Path
 from analysis import (
     FAMILIES,
     AnalysisError,
+    MixedOwnership,
     analyze,
 )
 from analysis.project import Location
@@ -45,9 +46,12 @@ def main() -> None:
     print(f"Findings: {len(findings)}")
     for f in findings:
         print(f"\n{f.family} — {f.description}")
-        print("  Regions: " + ", ".join(f.regions))
-        for site in f.allocation_sites:
-            print("  Allocation at " + where(site))
+        if isinstance(f, MixedOwnership):
+            print("  Bindings: " + ", ".join(f.bindings))
+        else:
+            print("  Regions: " + ", ".join(f.regions))
+            for site in f.allocation_sites:
+                print("  Allocation at " + where(site))
         for evidence in f.evidence:
             print(f"  {where(evidence.location)}: {evidence.detail}")
 

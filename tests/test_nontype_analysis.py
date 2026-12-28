@@ -292,3 +292,265 @@ def test_missing_source_and_empty_analysis_are_errors(tmp_path: Path) -> None:
     (tmp_path / "entry.c").unlink()
     with pytest.raises(AnalysisError, match="source"):
         analyze(tmp_path, cc)
+
+
+def test_mixed_storage_follows_assignments_wrappers_and_retries(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        owner="""
+        #include <stdlib.h>
+        void *resize(void *old, size_t n) { return realloc(old, n); }
+        void *ensure(void *p) { return resize(p, 20); }
+        void release(void *p) { free(p); }
+        """,
+        main="""
+        #include <stdlib.h>
+        void *ensure(void *);
+        void release(void *);
+        static char initial[5];
+        static char *buffer = initial;
+        int main(int argc, char **argv) {
+            char *p = buffer;
+            if (argc > 1) p = ensure(p == initial ? NULL : p);
+            buffer = p;
+            char small[12];
+            char *line = small;
+            if (argc > 2) line = malloc(200);
+            if (line != small) release(line);
+            if (line != small) release(line);
+        }
+        """,
+    )
+    findings = analyze(tmp_path, cc)
+    assert [f.bindings for f in findings] == [
+        ("buffer", "main.p"),
+        ("main.line",),
+    ]
+    assert [e.location.function for e in findings[0].evidence] == [
+        "buffer",
+        "main",
+        "ensure",
+        "resize",
+    ]
+    assert findings[0].evidence[-1].location.file == "owner.c"
+    assert "realloc" in findings[0].evidence[-1].detail
+    assert "free" in findings[1].evidence[-1].detail
+
+
+def test_distinct_fields_and_global_initializers(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        src="""
+        #include <stdlib.h>
+        typedef struct { int size; char *bytes; char *owner; } Record;
+        static char initial[12];
+        static Record first = {.bytes=initial};
+        static Record *table = &first;
+        static Record records[] = {{4, "demo", NULL}};
+        int main(int argc, char **argv) {
+            Record *p = table;
+            if (argc > 2) p = realloc(p == &first ? NULL : p, 200);
+            char *value = p[0].bytes;
+            if (value != initial) free(value);
+            records[0].owner = malloc(10);
+            free(records[0].owner);
+        }
+        """,
+    )
+    assert {f.bindings for f in analyze(tmp_path, cc)} == {
+        ("Record.bytes", "main.value"),
+        ("main.p", "table"),
+    }
+
+
+def test_repaired_views_do_not_consume_fixed_storage(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        src="""
+        #include <stdlib.h>
+        void visit(char *p);
+        struct Frame { char *view; char *owner; };
+        static char *pass(char *x) { char *local = x; return local; }
+        static char *forward(char *x) { return pass(x); }
+        int main(int argc, char **argv) {
+            char scratch[12];
+            char *owner = argc > 1 ? malloc(100) : NULL;
+            struct Frame f = {scratch, owner};
+            f.view = owner ? owner : scratch;
+            visit(forward(f.view));
+            free(forward(f.owner));
+            char *read = scratch;
+            char *empty = NULL;
+            if (read == scratch) free(empty);
+            free(read ? NULL : (void *)0);
+            free(realloc(NULL, 100));
+        }
+        """,
+    )
+    assert analyze(tmp_path, cc) == []
+
+
+def test_independent_owners_with_common_helper_and_reassignment(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        src="""
+        #include <stdlib.h>
+        void release(char *p) { free(p); }
+        char *unknown_origin(void);
+        int main(int argc, char **argv) {
+            char scratch[8];
+            char *first = scratch;
+            first = unknown_origin();
+            release(first);
+            char *second;
+            if (argc == 1) second = &scratch[2];
+            else { second = unknown_origin(); release(second); }
+        }
+        """,
+    )
+    assert {f.bindings for f in analyze(tmp_path, cc)} == {
+        ("main.first",),
+        ("main.second",),
+    }
+
+
+def test_shared_field_and_call_result(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        src="""
+        #include <stdlib.h>
+        static struct Cache { char *value; } cache;
+        void set(char *p) { cache.value = p; }
+        char *lookup(void) { return cache.value; }
+        void release(char *p) { free(p); }
+        int main(int argc, char **argv) {
+            static char tiny[4];
+            set(tiny);
+            if (argc > 1) { set(malloc(10)); release(lookup()); }
+        }
+        """,
+    )
+    [finding] = analyze(tmp_path, cc)
+    assert "Cache.value" in finding.bindings
+
+
+def test_only_free_the_value_read_from_an_address(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        src="""
+        #include <stdlib.h>
+        void dispose(char **addr) { free(*addr); }
+        void assign(char **addr, char *value) { *addr = value; }
+        int main(int argc, char **argv) {
+            char *owner = malloc(4);
+            dispose(&owner);
+            char fixed[4], *p;
+            assign(&p, fixed);
+            if (argc > 1) { p = malloc(40); free(p); }
+            char *slots[] = {"string", NULL};
+            if (argc > 2) { slots[0] = malloc(80); free(slots[0]); }
+        }
+        """,
+    )
+    assert {f.bindings for f in analyze(tmp_path, cc)} == {
+        ("main.p",),
+        ("main.slots",),
+    }
+
+
+def test_separate_declarations_and_array_parameters(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        a="""
+        void observe(char *);
+        void work(void);
+        struct Local { char *name; };
+        int main(void) {
+            struct Local item = {"literal"};
+            observe(item.name);
+            work();
+        }
+        """,
+        b="""
+        #include <stdlib.h>
+        struct Local { char *name; };
+        void discard(char data[]) { free(data); }
+        void work(void) {
+            struct Local item = {malloc(10)};
+            discard(item.name);
+        }
+        """,
+    )
+    assert analyze(tmp_path, cc) == []
+
+
+def test_select_analysis_family(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        src="""
+        #include <stdlib.h>
+        struct Rec { char *data; };
+        int main(int argc, char **argv) {
+            struct Rec *r = malloc(sizeof(*r) + 32);
+            r->data = (char *)(r+1);
+            char *word = "short";
+            if (argc > 1) { word = malloc(43); free(word); }
+        }
+        """,
+    )
+    assert [f.family for f in analyze(tmp_path, cc)] == [
+        "heterogeneous_allocation",
+        "mixed_ownership",
+    ]
+    assert [
+        f.family for f in analyze(tmp_path, cc, families=("heterogeneous_allocation",))
+    ] == ["heterogeneous_allocation"]
+    [mixed] = analyze(tmp_path, cc, families=("mixed_ownership",))
+    assert mixed.bindings == ("main.word",)
+    result = subprocess.run(
+        [
+            sys.executable,
+            CLI,
+            tmp_path,
+            "--compile-commands",
+            cc,
+            "--family",
+            "mixed_ownership",
+            "--json",
+        ],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    [item] = json.loads(result.stdout)["findings"]
+    assert item["family"] == "mixed_ownership"
+    assert item["bindings"] == ["main.word"]
+    with pytest.raises(AnalysisError):
+        analyze(tmp_path, cc, families=("unknown",))
+
+
+def test_output_helpers_keep_independent_pointed_slots(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        src="""
+        #include <stdlib.h>
+        struct Pair { char *owner, *view; };
+        static void put(char **slot, char *p) { *slot = p; }
+        static char *read_slot(char **slot) { return *slot; }
+        void observe(char *);
+        int main(int argc, char **argv) {
+            struct Pair p;
+            char local[8];
+            put(&p.owner, malloc(80));
+            put(&p.view, local);
+            observe(read_slot(&p.view));
+            free(read_slot(&p.owner));
+            if (argc > 1) {
+                put(&p.view, malloc(80));
+                free(p.view);
+            }
+        }
+    """,
+    )
+    [finding] = analyze(tmp_path, cc)
+    assert finding.bindings == ("Pair.view",)
