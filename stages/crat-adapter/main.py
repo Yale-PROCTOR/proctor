@@ -30,6 +30,7 @@ PLUGINS: dict[str, tuple[str, list[str]]] = {
     "extern": ("expand", ["--extern-ignore-return-type", "--extern-ignore-param-type"]),
     "preprocess": ("extern", []),
     "union": ("preprocess", []),
+    "void": ("union", []),
     "outparam": ("preprocess", ["--outparam-simplify"]),
     "punning": ("outparam", []),
     "enum": ("punning", []),

@@ -67,6 +67,7 @@ passes = [
   "expand",
   "preprocess",
   "union",
+  "void",
   "pointer",
   "io",
   "libc",

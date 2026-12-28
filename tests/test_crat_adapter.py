@@ -86,6 +86,15 @@ def test_union_is_opt_in_after_preprocess() -> None:
     assert ADAPTER.resolve_pass_plan({"passes": passes}) == [(p, []) for p in passes]
 
 
+def test_void_is_opt_in_before_pointer() -> None:
+    assert ADAPTER.resolve_pass_plan({"final_pass": "void"}) == [
+        *ADAPTER.resolve_pass_plan({"final_pass": "union"}),
+        ("void", []),
+    ]
+    passes = ["preprocess", "union", "void", "pointer"]
+    assert ADAPTER.resolve_pass_plan({"passes": passes}) == [(p, []) for p in passes]
+
+
 def test_prepare_is_an_explicit_opt_in_branch() -> None:
     assert ADAPTER.resolve_pass_plan({"final_pass": "prepare"}) == [
         ("expand", []),
