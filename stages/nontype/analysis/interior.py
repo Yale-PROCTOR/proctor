@@ -1,0 +1,425 @@
+"""Trace saved positions to their backing storage."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+from clang.cindex import Cursor, CursorKind as K, StorageClass, TypeKind as T
+
+from .project import Evidence, Project, operator, symbol, unwrap
+
+STORED = "stored_interior"
+
+
+@dataclass(frozen=True)
+class InteriorPointer:
+    family: str
+    description: str
+    bindings: tuple[str, ...]
+    evidence: tuple[Evidence, ...]
+
+
+# A path includes its root declaration so a->bytes and b->bytes remain
+# distinct. Only the cross-function facts about a field merge instances.
+type Path = tuple[Cursor, ...]
+_ARRAY = {T.CONSTANTARRAY, T.INCOMPLETEARRAY, T.VARIABLEARRAY}
+_PTR = _ARRAY | {T.POINTER}
+_ALLOCATE = {
+    "malloc",
+    "calloc",
+    "realloc",
+    "reallocarray",
+    "strdup",
+    "strndup",
+    "aligned_alloc",
+}
+_DROP = {"free", "realloc", "reallocarray"}
+_SEARCH = {"strchr", "strrchr", "strstr", "memchr", "memrchr", "rawmemchr", "strpbrk"}
+_WRITE = {
+    "memcpy": 0,
+    "memmove": 0,
+    "memset": 0,
+    "strcpy": 0,
+    "strncpy": 0,
+    "strcat": 0,
+    "strncat": 0,
+    "sprintf": 0,
+    "snprintf": 0,
+    "fgets": 0,
+    "fread": 0,
+    "read": 1,
+    "recv": 1,
+}
+
+
+def _name(path: Path) -> str:
+    return ".".join(d.spelling for d in path)
+
+
+def _key(decl: Cursor) -> str:
+    if decl.kind == K.FIELD_DECL:
+        return f"{decl.location.file}:{decl.location.offset}"
+    return symbol(decl)
+
+
+def _persistent(decl: Cursor) -> bool:
+    return (
+        decl.kind == K.FIELD_DECL
+        or decl.semantic_parent.kind == K.TRANSLATION_UNIT
+        or decl.storage_class == StorageClass.STATIC
+    )
+
+
+@dataclass(frozen=True)
+class _Ref:
+    path: Path
+    shifted: bool = False
+    address: bool = False
+
+
+@dataclass
+class _Summary:
+    # Parameter number and projected fields. Transfers are instantiated
+    # separately at each call, so two uses of a helper never share a base.
+    writes: set[tuple[int, Path]] = field(default_factory=set)
+    returns: set[tuple[int, Path, bool]] = field(default_factory=set)
+    allocates: bool = False
+
+
+@dataclass
+class _Store:
+    owner: Path
+    view: Path
+    at: Cursor
+    shifted: bool
+    embedded: bool
+
+
+class _Analysis:
+    def __init__(self, project: Project):
+        self.project = project
+        self.summaries: dict[str, _Summary] = {}
+        self.fields: dict[str, Cursor] = {}
+        self.stores: list[tuple[_Store, Cursor]] = []
+        self.owned: set[str] = set()
+        self.motion: dict[str, Evidence] = {}
+        self.written: dict[str, Evidence] = {}
+        self.results: list[InteriorPointer] = []
+
+    def collect_stores(self) -> None:
+        # Keep assignments from different functions together if they
+        # maintain the same relationship (e.g. initialization and growth).
+        groups: list[dict[str, tuple[str, Evidence]]] = []
+        roots: set[str] = set()
+        for store, function in self.stores:
+            owner, view = store.owner[-1], store.view[-1]
+            base, key = _key(owner), _key(view)
+            if base == key:
+                continue
+            if not (store.shifted or key in self.motion or store.embedded):
+                continue
+            if not _persistent(owner) and not store.embedded and key not in self.motion:
+                continue
+            evidence = Evidence(
+                self.project.location(store.at, function),
+                f"{_name(store.view)} points into {_name(store.owner)}",
+            )
+            # A saved position may be the origin for the next position.
+            # Keep the entire chain together across constructors and copies.
+            if store.owner == store.view[:-1]:
+                base = _key(view.semantic_parent)
+            if store.embedded or base in self.owned:
+                roots.add(base)
+            group = {}
+            for existing in groups.copy():
+                if base in existing or key in existing:
+                    group.update(existing)
+                    groups.remove(existing)
+            group.setdefault(base, (owner.spelling, evidence))
+            group.setdefault(key, (view.spelling, evidence))
+            groups.append(group)
+        for members in groups:
+            # Mutation through one cursor also affects a read-only view
+            # saved beside it. Check this after grouping all related slots.
+            if roots.isdisjoint(members) and members.keys().isdisjoint(self.written):
+                continue
+            evidence = list(dict.fromkeys(ev for _, ev in members.values()))
+            motion = next((self.motion[k] for k in members if k in self.motion), None)
+            if motion:
+                evidence.append(motion)
+            write = next((self.written[k] for k in members if k in self.written), None)
+            if write:
+                evidence.append(write)
+            self.results.append(
+                InteriorPointer(
+                    STORED,
+                    "Retained position in shared storage",
+                    tuple(name for name, _ in members.values()),
+                    tuple(evidence),
+                )
+            )
+
+
+class _Body:
+    def __init__(self, analysis: _Analysis, function: Cursor):
+        self.analysis = analysis
+        self.fn = function
+        self.params = {p: i for i, p in enumerate(function.get_arguments())}
+        self.summary = _Summary()
+        self.alias: dict[Path, _Ref] = {}
+        self.owners: dict[Cursor, set[Path]] = defaultdict(set)
+        self.saved: dict[Path, list[tuple[Path, _Ref, Cursor]]] = defaultdict(list)
+
+    def evidence(self, e: Cursor, detail: str) -> Evidence:
+        return Evidence(self.analysis.project.location(e, self.fn), detail)
+
+    def origin(self, ref: _Ref) -> _Ref:
+        src = self.alias.get(ref.path)
+        if src:
+            return _Ref(
+                src.path, ref.shifted or src.shifted, ref.address or src.address
+            )
+        return ref
+
+    def owned(self, path: Path) -> None:
+        self.owners[path[-1]].add(path)
+        self.analysis.owned.add(_key(path[-1]))
+
+    def access(self, ref: _Ref | None, e: Cursor, write: bool = False) -> None:
+        if not ref:
+            return
+        root = self.origin(ref).path
+        if write:
+            if root[0] in self.params:
+                self.summary.writes.add((self.params[root[0]], root[1:]))
+            if _persistent(root[-1]):
+                self.analysis.written.setdefault(
+                    _key(root[-1]), self.evidence(e, f"Write through {_name(ref.path)}")
+                )
+
+    def move(self, ref: _Ref, e: Cursor) -> None:
+        orig = self.origin(ref)
+        self.alias[ref.path] = _Ref(orig.path, True, orig.address)
+        if _persistent(ref.path[-1]):
+            self.analysis.motion.setdefault(
+                _key(ref.path[-1]),
+                self.evidence(e, f"{_name(ref.path)} advances within the storage"),
+            )
+        self.access(ref, e)
+
+    def assign(self, dst: Path, src: _Ref | None, e: Cursor) -> None:
+        if not src:
+            self.alias.pop(dst, None)
+            return
+        orig = self.origin(src)
+        if src.path == dst or orig.path == dst:
+            if src.shifted or orig.shifted:
+                self.move(_Ref(dst), e)
+            return
+        self.access(src, e)
+        if _persistent(dst[-1]):
+            self.saved[orig.path].append((dst, orig, e))
+        else:
+            self.alias[dst] = orig
+
+    def stores(self) -> None:
+        for root, items in self.saved.items():
+            for dst, src, e in items:
+                # Direct field relation, including a pointer to a member of
+                # the enclosing record. Check identity before merging fields.
+                same = root[:-1] == dst[:-1] and (len(dst) > 1 or _persistent(root[0]))
+                embedded = (
+                    len(dst) > 1
+                    and same
+                    and (src.address or root[-1].type.get_canonical().kind in _ARRAY)
+                    or root == dst[:-1]
+                    and src.shifted
+                )
+                if same or embedded:
+                    # Local ownership evidence distinguishes instances
+                    # even when they share a field declaration.
+                    owners = self.owners.get(root[-1])
+                    if owners and root not in owners and not embedded:
+                        continue
+                    self.analysis.stores.append(
+                        (_Store(root, dst, e, src.shifted, embedded), self.fn)
+                    )
+                elif len(root) == 1 and not _persistent(root[0]):
+                    # One temporary may initialize an owner and several views.
+                    others = [
+                        d
+                        for d, r, _ in items
+                        if d != dst and d[:-1] == dst[:-1] and not r.shifted
+                    ]
+                    if others:
+                        for owner in others:
+                            if _key(root[0]) in self.analysis.owned:
+                                self.owned(owner)
+                            self.analysis.stores.append(
+                                (_Store(owner, dst, e, src.shifted, False), self.fn)
+                            )
+                    elif (
+                        root[0].kind == K.VAR_DECL
+                        and _key(root[0]) in self.analysis.owned
+                    ):
+                        self.analysis.stores.append(
+                            (_Store(root, dst, e, src.shifted, False), self.fn)
+                        )
+
+    def call(self, e: Cursor) -> _Ref | None:
+        args = [self.visit(arg) for arg in e.get_arguments()]
+        fn = e.referenced
+        if not fn:
+            return None
+        name = fn.spelling
+        summary = self.analysis.summaries.get(symbol(fn), _Summary())
+        for i, r in enumerate(args):
+            self.access(r, e, _WRITE.get(name) == i)
+        if name in _DROP and args and (arg := args[0]):
+            self.owned(self.origin(arg).path)
+        for i, tail in summary.writes:
+            if i < len(args) and (arg := args[i]):
+                if tail:
+                    self.access(_Ref(self.origin(arg).path + tail), e, True)
+                else:
+                    self.access(arg, e, True)
+        if name in _SEARCH and args and (arg := args[0]):
+            return _Ref(arg.path, True)
+        if len(summary.returns) == 1:
+            i, tail, shifted = next(iter(summary.returns))
+            if i < len(args) and (arg := args[i]):
+                root = self.origin(arg).path if tail else arg.path
+                return _Ref(root + tail, arg.shifted or shifted)
+        return None
+
+    def fresh(self, e: Cursor) -> bool:
+        node = unwrap(e)
+        if node.kind != K.CALL_EXPR or not node.referenced:
+            return False
+        return (
+            node.spelling in _ALLOCATE
+            or self.analysis.summaries.get(
+                symbol(node.referenced), _Summary()
+            ).allocates
+        )
+
+    def visit(
+        self, node: Cursor, write: bool = False, address: bool = False
+    ) -> _Ref | None:
+        e = unwrap(node)
+        kind = e.kind
+        if kind == K.DECL_REF_EXPR:
+            return (
+                _Ref((e.referenced,))
+                if address or e.type.get_canonical().kind in _PTR
+                else None
+            )
+        if kind == K.CALL_EXPR:
+            return self.call(e)
+        children = list(e.get_children())
+        if kind == K.VAR_DECL:
+            if children:
+                init = children[-1]
+                src = self.visit(init)
+                if e.type.get_canonical().kind == T.POINTER:
+                    self.assign((e,), src, e)
+                    if self.fresh(init):
+                        self.owned((e,))
+            return None
+        if kind == K.MEMBER_REF_EXPR and children:
+            base = self.visit(children[0], address=True)
+            if base:
+                if address or e.type.get_canonical().kind in _PTR:
+                    # Header fields in two translation units have different
+                    # libclang cursors even when they refer to the same slot.
+                    member = self.analysis.fields.setdefault(
+                        _key(e.referenced), e.referenced
+                    )
+                    return _Ref(self.origin(base).path + (member,))
+                self.access(base, e, write)
+            return None
+        if kind == K.ARRAY_SUBSCRIPT_EXPR:
+            ref = self.visit(children[0])
+            self.visit(children[1])
+            self.access(ref, e, write)
+            return None
+        if kind == K.UNARY_OPERATOR:
+            op = operator(e)
+            x = unwrap(children[0])
+            if op == "&" and x.kind == K.ARRAY_SUBSCRIPT_EXPR:
+                arr, idx = x.get_children()
+                ref = self.visit(arr)
+                self.visit(idx)
+                return _Ref(ref.path, True) if ref else None
+            ref = self.visit(x, op in ("++", "--"), address=op == "&")
+            if op == "&":
+                if ref:
+                    return _Ref(ref.path, ref.shifted, True)
+            elif op == "*":
+                self.access(ref, e, write)
+            elif op in ("++", "--") and ref:
+                self.move(ref, e)
+                return _Ref(ref.path, True)
+            return None
+        if kind in (K.BINARY_OPERATOR, K.COMPOUND_ASSIGNMENT_OPERATOR):
+            op = operator(e)
+            left, right = children
+            mut = op == "=" or kind == K.COMPOUND_ASSIGNMENT_OPERATOR
+            a = self.visit(left, mut)
+            b = self.visit(right)
+            if op == "=" and a:
+                self.assign(a.path, b, e)
+                if self.fresh(right):
+                    self.owned(a.path)
+                return a
+            if op in ("+=", "-=") and a:
+                self.move(a, e)
+                return a
+            if (
+                op in ("+", "-")
+                and (ref := a or b)
+                and e.type.get_canonical().kind == T.POINTER
+            ):
+                return _Ref(ref.path, True)
+            self.access(a, e)
+            self.access(b, e)
+            return None
+        if kind == K.RETURN_STMT and children:
+            ref = self.visit(children[0])
+            if ref:
+                self.access(ref, e)
+                orig = self.origin(ref)
+                if orig.path[0] in self.params:
+                    self.summary.returns.add(
+                        (self.params[orig.path[0]], orig.path[1:], orig.shifted)
+                    )
+                elif _key(orig.path[-1]) in self.analysis.owned:
+                    self.summary.allocates = True
+            elif self.fresh(children[0]):
+                self.summary.allocates = True
+            return None
+        if kind == K.IF_STMT and len(children) == 3:
+            # Definitions created by the true arm aren't live in the false
+            # arm. Retain recorded uses from both for the enclosing scope.
+            cond, yes, no = children
+            self.visit(cond)
+            alias = self.alias.copy()
+            self.visit(yes)
+            self.alias = alias
+            self.visit(no)
+            return None
+        for c in children:
+            self.visit(c)
+        return None
+
+
+def analyze_interiors(project: Project) -> list[InteriorPointer]:
+    analysis = _Analysis(project)
+    for decl in (*project.globals, *project.functions):
+        body = _Body(analysis, decl)
+        body.visit(decl)
+        analysis.summaries[symbol(decl)] = body.summary
+        body.stores()
+    analysis.collect_stores()
+    return sorted(analysis.results, key=lambda f: (f.family, f.evidence, f.bindings))

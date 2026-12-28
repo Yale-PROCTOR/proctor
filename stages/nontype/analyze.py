@@ -8,6 +8,7 @@ from pathlib import Path
 from analysis import (
     FAMILIES,
     AnalysisError,
+    InteriorPointer,
     MixedOwnership,
     OwnershipTransfer,
     analyze,
@@ -47,7 +48,7 @@ def main() -> None:
     print(f"Findings: {len(findings)}")
     for f in findings:
         print(f"\n{f.family} — {f.description}")
-        if isinstance(f, (MixedOwnership, OwnershipTransfer)):
+        if isinstance(f, (MixedOwnership, OwnershipTransfer, InteriorPointer)):
             print("  Bindings: " + ", ".join(f.bindings))
         else:
             print("  Regions: " + ", ".join(f.regions))

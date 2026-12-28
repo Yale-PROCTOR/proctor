@@ -252,8 +252,9 @@ def test_command_flags_and_json(tmp_path: Path) -> None:
         capture_output=True,
         check=True,
     )
-    [finding] = json.loads(result.stdout)["findings"]
+    [finding, position] = json.loads(result.stdout)["findings"]
     assert finding["allocation_sites"][0]["file"] == "source.c"
+    assert position["family"] == "stored_interior"
     assert not (tmp_path / "source.o").exists()
 
 
@@ -501,6 +502,7 @@ def test_select_analysis_family(tmp_path: Path) -> None:
     assert [f.family for f in analyze(tmp_path, cc)] == [
         "heterogeneous_allocation",
         "mixed_ownership",
+        "stored_interior",
     ]
     assert [
         f.family for f in analyze(tmp_path, cc, families=("heterogeneous_allocation",))
