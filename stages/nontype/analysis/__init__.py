@@ -6,7 +6,7 @@ from .heterogeneous_allocation import (
     Finding as HeterogeneousAllocation,
     analyze_allocations,
 )
-from .interior import STORED, InteriorPointer, analyze_interiors
+from .interior import LOCAL, STORED, InteriorPointer, analyze_interiors
 from .mixed_ownership import MixedOwnership, analyze_mixed_ownership
 from .ownership_transfer import OwnershipTransfer, analyze_ownership_transfer
 from .project import AnalysisError, load_project
@@ -29,6 +29,7 @@ FAMILIES = (
     MixedOwnership.family,
     OwnershipTransfer.family,
     STORED,
+    LOCAL,
 )
 
 
@@ -48,6 +49,6 @@ def analyze(
         findings.extend(analyze_mixed_ownership(source))
     if OwnershipTransfer.family in families:
         findings.extend(analyze_ownership_transfer(source))
-    if STORED in families:
-        findings.extend(analyze_interiors(source))
+    if STORED in families or LOCAL in families:
+        findings.extend(analyze_interiors(source, families))
     return findings

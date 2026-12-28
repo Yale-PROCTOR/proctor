@@ -1,4 +1,4 @@
-"""Trace saved positions to their backing storage."""
+"""Trace saved positions and overlapping local cursors to their backing storage."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from clang.cindex import Cursor, CursorKind as K, StorageClass, TypeKind as T
 from .project import Evidence, Project, operator, symbol, unwrap
 
 STORED = "stored_interior"
+LOCAL = "local_cursor"
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,7 @@ _WRITE = {
     "read": 1,
     "recv": 1,
 }
+_LOOP = {K.DO_STMT, K.WHILE_STMT, K.FOR_STMT}
 
 
 def _name(path: Path) -> str:
@@ -88,6 +90,23 @@ class _Summary:
 
 
 @dataclass
+class _Use:
+    """One lifetime, from a definition through its last observed use."""
+
+    path: Path
+    start: int
+    born: Cursor
+    move: Cursor | None = None
+    reads: dict[int, Cursor] = field(default_factory=dict)
+    writes: dict[int, Cursor] = field(default_factory=dict)
+    end: int = 0
+
+    def during(self, events: dict[int, Cursor]) -> Cursor | None:
+        # Reading the base to create this cursor doesn't count as a conflict.
+        return next((v for i, v in events.items() if self.start < i <= self.end), None)
+
+
+@dataclass
 class _Store:
     owner: Path
     view: Path
@@ -97,8 +116,10 @@ class _Store:
 
 
 class _Analysis:
-    def __init__(self, project: Project):
+    def __init__(self, project: Project, families: tuple[str, ...]):
         self.project = project
+        self.stored = STORED in families
+        self.local = LOCAL in families
         self.summaries: dict[str, _Summary] = {}
         self.fields: dict[str, Cursor] = {}
         self.stores: list[tuple[_Store, Cursor]] = []
@@ -170,6 +191,10 @@ class _Body:
         self.alias: dict[Path, _Ref] = {}
         self.owners: dict[Cursor, set[Path]] = defaultdict(set)
         self.saved: dict[Path, list[tuple[Path, _Ref, Cursor]]] = defaultdict(list)
+        self.active: dict[Path, _Use] = {}
+        self.groups: dict[Path, list[_Use]] = defaultdict(list)
+        self.replacements: set[tuple[Path, Cursor]] = set()
+        self.time = 0
 
     def evidence(self, e: Cursor, detail: str) -> Evidence:
         return Evidence(self.analysis.project.location(e, self.fn), detail)
@@ -186,6 +211,13 @@ class _Body:
         self.owners[path[-1]].add(path)
         self.analysis.owned.add(_key(path[-1]))
 
+    def use(self, ref: _Ref) -> _Use:
+        if ref.path not in self.active:
+            row = _Use(ref.path, self.time, ref.path[-1])
+            self.groups[self.origin(ref).path].append(row)
+            self.active[ref.path] = row
+        return self.active[ref.path]
+
     def access(self, ref: _Ref | None, e: Cursor, write: bool = False) -> None:
         if not ref:
             return
@@ -193,24 +225,31 @@ class _Body:
         if write:
             if root[0] in self.params:
                 self.summary.writes.add((self.params[root[0]], root[1:]))
-            if _persistent(root[-1]):
+            if self.analysis.stored and _persistent(root[-1]):
                 self.analysis.written.setdefault(
                     _key(root[-1]), self.evidence(e, f"Write through {_name(ref.path)}")
                 )
+        if self.analysis.local:
+            row = self.use(ref)
+            row.end = self.time
+            (row.writes if write else row.reads)[self.time] = e
 
     def move(self, ref: _Ref, e: Cursor) -> None:
         orig = self.origin(ref)
         self.alias[ref.path] = _Ref(orig.path, True, orig.address)
-        if _persistent(ref.path[-1]):
+        if self.analysis.stored and _persistent(ref.path[-1]):
             self.analysis.motion.setdefault(
                 _key(ref.path[-1]),
                 self.evidence(e, f"{_name(ref.path)} advances within the storage"),
             )
+        if self.analysis.local:
+            self.use(ref).move = e
         self.access(ref, e)
 
     def assign(self, dst: Path, src: _Ref | None, e: Cursor) -> None:
         if not src:
             self.alias.pop(dst, None)
+            self.active.pop(dst, None)
             return
         orig = self.origin(src)
         if src.path == dst or orig.path == dst:
@@ -219,9 +258,16 @@ class _Body:
             return
         self.access(src, e)
         if _persistent(dst[-1]):
-            self.saved[orig.path].append((dst, orig, e))
+            if self.analysis.stored:
+                self.saved[orig.path].append((dst, orig, e))
         else:
             self.alias[dst] = orig
+            if self.analysis.local:
+                self.active.pop(dst, None)
+                row = self.use(_Ref(dst))
+                row.born = e
+                if orig.shifted:
+                    row.move = e
 
     def stores(self) -> None:
         for root, items in self.saved.items():
@@ -267,6 +313,65 @@ class _Body:
                             (_Store(root, dst, e, src.shifted, False), self.fn)
                         )
 
+    def cursors(self) -> None:
+        for base, group in self.groups.items():
+            names = set()
+            evidence = []
+            for row in group:
+                if row.path == base or not row.end:
+                    continue
+                for peer in group:
+                    if row.path == peer.path or not (row.move or peer.move):
+                        continue
+                    if peer.path == base:
+                        # Owners can be used before and after a temporary
+                        # borrow. Require an actual use within the interval.
+                        change = row.during(peer.writes)
+                        use = row.during(peer.reads)
+                        if not change and not (use and row.writes):
+                            continue
+                    else:
+                        # Compare the later definition against aliases that
+                        # were still live when it was created.
+                        if not peer.start <= row.start < peer.end:
+                            continue
+                        change = next(iter(peer.writes.values()), None)
+                        if not change and not row.writes:
+                            continue
+                        use = peer.born
+                    names.update((_name(base), _name(row.path), _name(peer.path)))
+                    if evidence:
+                        continue
+                    writer = peer.path if change else row.path
+                    at = change or next(iter(row.writes.values()))
+                    detail = (
+                        f"Owner of {_name(writer)} passed for replacement"
+                        if (writer, at) in self.replacements
+                        else f"Write through {_name(writer)}"
+                    )
+                    evidence = [
+                        self.evidence(
+                            row.born, f"{_name(row.path)} derived from {_name(base)}"
+                        ),
+                        self.evidence(at, detail),
+                    ]
+                    if use and (peer.path != base or not change):
+                        detail = (
+                            f"Use of {_name(base)} while {_name(row.path)} is live"
+                            if peer.path == base
+                            else f"{_name(peer.path)} derived from {_name(base)}"
+                        )
+                        evidence.append(self.evidence(use, detail))
+            if evidence:
+                self.analysis.results.append(
+                    InteriorPointer(
+                        LOCAL,
+                        "Overlapping cursors into one buffer",
+                        tuple(sorted(names)),
+                        tuple(evidence),
+                    )
+                )
+
     def call(self, e: Cursor) -> _Ref | None:
         args = [self.visit(arg) for arg in e.get_arguments()]
         fn = e.referenced
@@ -284,6 +389,16 @@ class _Body:
                     self.access(_Ref(self.origin(arg).path + tail), e, True)
                 else:
                     self.access(arg, e, True)
+                    if self.analysis.local and arg.address:
+                        # Passing &record to a helper that replaces the
+                        # record also changes what record->field denotes.
+                        root = self.origin(arg).path
+                        for base in tuple(self.groups):
+                            if len(base) > len(root) and base[: len(root)] == root:
+                                self.replacements.add((base, e))
+                                row = self.use(_Ref(base))
+                                row.writes[self.time] = e
+                                row.end = self.time
         if name in _SEARCH and args and (arg := args[0]):
             return _Ref(arg.path, True)
         if len(summary.returns) == 1:
@@ -309,6 +424,7 @@ class _Body:
     ) -> _Ref | None:
         e = unwrap(node)
         kind = e.kind
+        self.time += 1
         if kind == K.DECL_REF_EXPR:
             return (
                 _Ref((e.referenced,))
@@ -404,22 +520,33 @@ class _Body:
             # arm. Retain recorded uses from both for the enclosing scope.
             cond, yes, no = children
             self.visit(cond)
-            alias = self.alias.copy()
+            alias, active = self.alias.copy(), self.active.copy()
             self.visit(yes)
-            self.alias = alias
+            self.alias, self.active = alias, active
             self.visit(no)
             return None
+        start = self.time
         for c in children:
             self.visit(c)
+        if kind in _LOOP:
+            for row in self.active.values():
+                if row.start < start < row.end:
+                    row.end = self.time
         return None
 
 
-def analyze_interiors(project: Project) -> list[InteriorPointer]:
-    analysis = _Analysis(project)
+def analyze_interiors(
+    project: Project, families: tuple[str, ...] = (STORED, LOCAL)
+) -> list[InteriorPointer]:
+    analysis = _Analysis(project, families)
     for decl in (*project.globals, *project.functions):
         body = _Body(analysis, decl)
         body.visit(decl)
         analysis.summaries[symbol(decl)] = body.summary
-        body.stores()
-    analysis.collect_stores()
+        if analysis.stored:
+            body.stores()
+        if analysis.local:
+            body.cursors()
+    if analysis.stored:
+        analysis.collect_stores()
     return sorted(analysis.results, key=lambda f: (f.family, f.evidence, f.bindings))

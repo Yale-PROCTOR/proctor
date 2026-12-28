@@ -1,19 +1,24 @@
-"""Stored positions in synthetic C projects."""
+"""Stored positions and competing local cursors in synthetic C projects."""
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+from dataclasses import asdict
 from pathlib import Path
 
+import pytest
 
 from stages.nontype.analysis import InteriorPointer, analyze
-from tests.test_nontype_analysis import database
+from tests.test_nontype_analysis import CLI, database
 
 
 def positions(root: Path, source: str) -> list[InteriorPointer]:
     cc = database(root, source=source)
     return [
         f
-        for f in analyze(root, cc, families=("stored_interior",))
+        for f in analyze(root, cc, families=("stored_interior", "local_cursor"))
         if isinstance(f, InteriorPointer)
     ]
 
@@ -152,3 +157,146 @@ def test_external_borrows_different_instances_and_node_edges(tmp_path: Path) -> 
         )
         == []
     )
+
+
+def test_position_survives_owner_swap_and_helper_writes_across_units(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "stream.h").write_text("""
+        struct Stream { char *data; };
+        char *locate(struct Stream *);
+        void fill(struct Stream *);
+        void swap(struct Stream **, struct Stream **);
+    """)
+    cc = database(
+        tmp_path,
+        library="""
+        #include "stream.h"
+        char *locate(struct Stream *s) {
+            char *p = s->data;
+            p++;
+            return p;
+        }
+        void fill(struct Stream *s) { s->data[1] = 3; }
+        void swap(struct Stream **a, struct Stream **b) {
+            struct Stream *t = *a; *a = *b; *b = t;
+        }
+        """,
+        client="""
+        #include "stream.h"
+        int main(void) {
+            char first[8] = {0}, second[8] = {0};
+            struct Stream left = {first}, right = {second};
+            struct Stream *a = &left, *b = &right;
+            char *keep = locate(a);
+            swap(&a, &b);
+            char *view = locate(a);
+            fill(a);
+            return *keep + *view;
+        }
+        """,
+    )
+    results = analyze(tmp_path, cc, families=("local_cursor",))
+    assert [(f.family, f.bindings) for f in results] == [
+        ("local_cursor", ("keep", "left.data", "view")),
+    ]
+    assert any("replacement" in e.detail for e in results[0].evidence)
+
+
+def test_writing_aliases_and_direct_base_uses(tmp_path: Path) -> None:
+    results = positions(
+        tmp_path,
+        """
+        static void update(char *out) { out[0] = 3; }
+        static int walk(char *buf) {
+            char *write = buf;
+            char *read = &buf[2];
+            *write++ = *read;
+            return *read++ + *write;
+        }
+        static int fill(char *bytes) {
+            char *cursor = bytes + 2;
+            update(bytes);
+            return *cursor;
+        }
+        static int reverse(char *s) {
+            char *p = s;
+            *p++ = 1;
+            return s[0] + *p;
+        }
+        int main(void) {
+            char buf[10] = {0};
+            return walk(buf) + fill(buf) + reverse(buf);
+        }
+        """,
+    )
+    assert [f.bindings for f in results] == [
+        ("buf", "read", "write"),
+        ("bytes", "cursor"),
+        ("p", "s"),
+    ]
+    assert all(f.family == "local_cursor" for f in results)
+    assert all(e.location.line > 0 for f in results for e in f.evidence)
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "char *p = s, *end = s+4; while (p < end && *p) ++p; return p-s;",
+        "char *p = s+2; *p++ = 1; s[0] = 3; return s[1];",
+        "char *p = s+2; *p++ = 1; char *q = s+4; return *q;",
+        "char *p = s+2; *p++ = 1; s[0] = 3; p = s+4; return *p;",
+        "char *p = s+2; if (argc) *p = 1; else { s[0] = 2; p=s+3; } return *p;",
+        "char *p = s; char *q = s; *p = 1; return *q;",
+        "char *p = select_field(s); update(t); return *p;",
+    ],
+)
+def test_read_only_separate_lifetimes_and_unrelated_storage(
+    tmp_path: Path, code: str
+) -> None:
+    assert (
+        positions(
+            tmp_path,
+            f"""
+        static char *select_field(char *s) {{ return s + 1; }}
+        static void update(char *s) {{ *s = 1; }}
+        int main(int argc, char **argv) {{
+            char s[8] = {{0}}, t[8] = {{0}};
+            {code}
+        }}
+        """,
+        )
+        == []
+    )
+
+
+def test_selectors_and_default_cli_agree_with_api(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        source="""
+        struct State { char data[4], *keep; };
+        int main(void) {
+            struct State s = {0};
+            s.keep = s.data + 2;
+            char *p = s.data + 1;
+            s.data[0] = 5;
+            return *p;
+        }
+        """,
+    )
+    expected = analyze(tmp_path, cc)
+    assert {f.family for f in expected} == {"local_cursor", "stored_interior"}
+    for finding in expected:
+        assert analyze(tmp_path, cc, families=(finding.family,)) == [finding]
+    args = [sys.executable, CLI, tmp_path, "--compile-commands", cc]
+    result = subprocess.run(
+        [*args, "--json"], text=True, capture_output=True, check=True
+    )
+    assert json.loads(result.stdout)["findings"] == json.loads(
+        json.dumps([asdict(f) for f in expected])
+    )
+    result = subprocess.run(
+        [*args, "--family", "local_cursor"], text=True, capture_output=True, check=True
+    )
+    assert "Bindings: p, s.data" in result.stdout
+    assert "stored_interior" not in result.stdout
