@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict
+from copy import copy
 from dataclasses import dataclass, field, replace
+from itertools import zip_longest
 
 from clang.cindex import Cursor, CursorKind as K, TypeKind as T
 
@@ -22,6 +25,7 @@ class SharedNodes:
 _ARRAY = {T.CONSTANTARRAY, T.INCOMPLETEARRAY, T.VARIABLEARRAY}
 _LOOP = {K.DO_STMT, K.WHILE_STMT, K.FOR_STMT}
 _RESULT = -1
+_MAX_PATHS = 4
 
 
 def _record(e: Cursor) -> str | None:
@@ -59,6 +63,7 @@ class _Link:
     target: _Node
     at: Cursor
     stored: bool
+    position: bool = False
 
 
 @dataclass
@@ -67,6 +72,7 @@ class _Summary:
     returns: set[Path] = field(default_factory=set)
     releases: set[int] = field(default_factory=set)
     writes: set[int] = field(default_factory=set)
+    indices: dict[str, int] = field(default_factory=dict)
 
 
 def _name(slot: Slot) -> str:
@@ -81,6 +87,10 @@ def _extend(owner: _Node, label: str) -> Path | None:
         return None
     index, steps = owner.path
     return index, (*steps, label)
+
+
+def _index(expr: Cursor) -> str:
+    return "[" + "".join(t.spelling for t in unwrap(expr).get_tokens()) + "]"
 
 
 def _path(fields: dict[Slot, _Link], start: _Node, end: _Node) -> list[Slot] | None:
@@ -106,23 +116,60 @@ class _Loop:
     indices: set[str] = field(default_factory=set)
 
 
+@dataclass
+class _Group:
+    roles: set[str]
+    direct: dict[SharedNodes, bool]
+
+
+def _witnesses(candidates: dict[SharedNodes, bool]) -> SharedNodes:
+    # A modification of this particular object is stronger evidence than
+    # an unrelated mutation of the same type elsewhere in the project.
+    ordered = sorted(candidates, key=candidates.__getitem__, reverse=True)
+    primary = ordered[0]
+    if primary.kind != "sharing" or len(candidates) == 1:
+        return primary
+    extra = []
+    destinations = set()
+    for candidate in ordered:
+        # Keep the primary witness and at most three other link sites.
+        # A directly observed mutation can distinguish different indices.
+        dest = re.sub(r"\[[^]]*\]", "[]", candidate.bindings[-1])
+        source = candidate.bindings[0] if candidates[candidate] else None
+        if (dest, source) in destinations:
+            continue
+        if source is None and any(d == dest for d, _ in destinations):
+            continue
+        destinations.add((dest, source))
+        if candidate is primary:
+            continue
+        extra.append(candidate.evidence[-2])
+        if candidates[candidate]:
+            extra.append(candidate.evidence[-1])
+        if len(destinations) == 4:
+            break
+    return replace(primary, evidence=tuple(dict.fromkeys((*primary.evidence, *extra))))
+
+
 class _Analysis:
     def __init__(self, project: Project):
         self.project = project
         self.summaries: dict[str, _Summary] = {}
         self.mutations: dict[str, dict[Cursor, Cursor]] = defaultdict(dict)
         self.shared: list[tuple[str, Cursor | None, SharedNodes]] = []
-        self.groups: list[tuple[str, set[str], SharedNodes]] = []
+        self.groups: dict[tuple[str, str], list[_Group]] = defaultdict(list)
 
-    def add(self, record: str, result: SharedNodes) -> None:
+    def add(self, record: str, result: SharedNodes, *, direct: bool = True) -> None:
         # Variable-index accesses to the same collection can expose many
         # instances of the same retained relationship.
         roles = {s.partition("[")[0] for s in result.bindings}
-        for key, members, earlier in self.groups:
-            if key == record and earlier.kind == result.kind and members & roles:
-                members.update(roles)
+        groups = self.groups[record, result.kind]
+        for group in groups:
+            if group.roles & roles:
+                group.roles.update(roles)
+                group.direct[result] = direct
                 return
-        self.groups.append((record, roles, result))
+        groups.append(_Group(roles, {result: direct}))
 
     def results(self) -> list[SharedNodes]:
         # Other functions can mutate a retained record after the function
@@ -136,10 +183,19 @@ class _Analysis:
                     continue
                 loc = self.project.location(site, writer)
                 change = Evidence(loc, "Function modifies or releases this record type")
-                self.add(record, replace(result, evidence=(*result.evidence, change)))
+                self.add(
+                    record,
+                    replace(result, evidence=(*result.evidence, change)),
+                    direct=False,
+                )
                 break
         return sorted(
-            (f for _, _, f in self.groups), key=lambda f: (f.evidence, f.kind)
+            (
+                _witnesses(group.direct)
+                for groups in self.groups.values()
+                for group in groups
+            ),
+            key=lambda f: (f.evidence, f.kind),
         )
 
 
@@ -154,17 +210,35 @@ class _Body:
         self.replaced: set[Path] = set()
         self.external: set[_Node] = set()
 
+    def fork(self) -> _Body:
+        branch = copy(self)
+        branch.links = self.links.copy()
+        branch.loops = [
+            _Loop(loop.entry, loop.advanced.copy(), loop.indices.copy())
+            for loop in self.loops
+        ]
+        branch.replaced = self.replaced.copy()
+        branch.external = self.external.copy()
+        s = self.summary
+        branch.summary = _Summary(
+            s.stores.copy(), s.returns.copy(), s.releases.copy(), s.writes.copy()
+        )
+        return branch
+
     def evidence(self, e: Cursor, detail: str) -> Evidence:
         return Evidence(self.analysis.project.location(e, self.fn), detail)
 
-    def load(self, slot: Slot, e: Cursor, record: str) -> _Node:
+    def load(self, slot: Slot, e: Cursor, record: str, position: bool = False) -> _Node:
         owner, key = slot
         if owner and ("++" in key or "--" in key):
             # A pop consumes its slot. The next read of the same expression
             # accesses a different element.
             return _Node(_name(slot), record)
         if slot in self.links:
-            val = self.links[slot].target
+            link = self.links[slot]
+            val = link.target
+            if link.position and not position:
+                self.links[slot] = _Link(val, e, False)
             if not val.record:
                 val.record = record
             return val
@@ -176,7 +250,7 @@ class _Body:
         elif key in self.params:
             path = (self.params[key], ())
         val = _Node(_name(slot), record, path)
-        self.links[slot] = _Link(val, e, False)
+        self.links[slot] = _Link(val, e, False, position)
         if not owner and (path or key.semantic_parent.kind == K.TRANSLATION_UNIT):
             self.external.add(val)
         return val
@@ -309,7 +383,12 @@ class _Body:
             return
         names, evidence = self.witness(slots)
         if at:
-            evidence += (self.evidence(at, "Record modified or released"),)
+            detail = (
+                f"{at.spelling} may modify or release {target.name}"
+                if at.kind == K.CALL_EXPR
+                else f"Write to {target.name}"
+            )
+            evidence += (self.evidence(at, detail),)
         result = SharedNodes(
             "sharing", "Multiple retained paths to a mutable record", names, evidence
         )
@@ -320,6 +399,7 @@ class _Body:
         # temporarily expose two paths to a middle subtree between stores.
         incoming: dict[_Node, list[Slot]] = defaultdict(list)
         cyclic = set()
+        positions = set()
         for slot, edge in self.links.items():
             owner, key = slot
             if not owner:
@@ -327,7 +407,11 @@ class _Body:
             target = edge.target
             if not target.record:
                 continue
-            if key != "*" and not (not edge.stored and key == "[*]"):
+            # Forming a position, including a possible one-past-end pointer,
+            # is insufficient to establish that this slot contains an object.
+            if edge.position:
+                positions.add(target)
+            elif key != "*":
                 incoming[target].append(slot)
             if not edge.stored or target in cyclic:
                 continue
@@ -343,9 +427,13 @@ class _Body:
         # node. Ignore additional local names used for ordinary traversal.
         # Other functions can observe paths through parameters and returned
         # owners. Temporary local copies made while growing a table die here.
-        roots = self.external | ({returned} if returned else set())
+        roots = self.external.copy()
+        # Popping a node can leave a stale successor link in the returned
+        # object. Require an observed use before treating that as sharing.
+        if returned and returned.path not in self.replaced:
+            roots.add(returned)
         for target, slots in incoming.items():
-            if len(slots) < 2:
+            if len(slots) < 2 or target in positions:
                 continue
             if not all(self.links[s].stored for s in slots):
                 if target in cyclic:
@@ -384,7 +472,8 @@ class _Body:
         return (val, label)
 
     def call(self, e: Cursor) -> _Node | None:
-        args = [self.visit(arg) for arg in e.get_arguments()]
+        actuals = list(e.get_arguments())
+        args = [self.visit(arg) for arg in actuals]
         fn = e.referenced
         if (
             fn
@@ -401,6 +490,16 @@ class _Body:
         record = _record(e)
         result = _Node(f"{e.spelling}()", record) if record is not None else None
 
+        def bind(label: str) -> str:
+            # Distinguish lookups through the same helper at two indices.
+            if (
+                summary
+                and (i := summary.indices.get(label)) is not None
+                and i < len(actuals)
+            ):
+                return _index(actuals[i])
+            return label
+
         def resolve(path: Path) -> _Node | None:
             index, tail = path
             val = (
@@ -413,7 +512,9 @@ class _Body:
             for label in tail:
                 if val is None:
                     break
-                val = self.load(self.follow(val, label), e, "")
+                val = self.load(
+                    self.follow(val, bind(label)), e, "", position=label.startswith("[")
+                )
             return val
 
         if summary:
@@ -427,10 +528,33 @@ class _Body:
                 val = resolve(src) if src else None
                 owner = resolve((index, tail[:-1]))
                 if owner:
-                    self.store(self.follow(owner, tail[-1]), val, e)
+                    self.store(self.follow(owner, bind(tail[-1])), val, e)
             if record is not None and len(summary.returns) == 1:
-                return resolve(next(iter(summary.returns)))
+                result = resolve(next(iter(summary.returns)))
+                if result and not result.record:
+                    result.record = record
         return result
+
+    def indexed(self, left: Cursor, right: Cursor) -> Slot | None:
+        # C accepts both i[a] and a[i], and both i+a and a+i.
+        if left.type.get_canonical().kind in _ARRAY | {T.POINTER}:
+            array, index = left, right
+        else:
+            array, index = right, left
+        base = self.visit(array)
+        self.visit(index)
+        if base:
+            return base, _index(index)
+        return None
+
+    def position(self, slot: Slot | None, e: Cursor) -> _Node | None:
+        if slot is None:
+            return None
+        if e.type.get_canonical().get_pointee().kind == T.POINTER:
+            return _Node("&" + _name(slot), "", address=slot)
+        if (record := _record(e)) is not None:
+            return self.load(slot, e, record, position=True)
+        return None
 
     def slot(self, e: Cursor) -> Slot | None:
         if e.kind == K.DECL_REF_EXPR and e.referenced:
@@ -440,12 +564,7 @@ class _Body:
             if base:
                 return base, "." + e.spelling
         if e.kind == K.ARRAY_SUBSCRIPT_EXPR:
-            arr, index = e.get_children()
-            base = self.visit(arr)
-            self.visit(index)
-            if base:
-                label = "".join(t.spelling for t in index.get_tokens())
-                return base, f"[{label}]"
+            return self.indexed(*e.get_children())
         if e.kind == K.UNARY_OPERATOR and operator(e) == "*":
             base = self.visit(next(e.get_children()))
             if base:
@@ -500,6 +619,8 @@ class _Body:
         if kind == K.UNARY_OPERATOR:
             op = operator(e)
             arg = unwrap(children[0])
+            if op == "&" and arg.kind == K.ARRAY_SUBSCRIPT_EXPR:
+                return self.position(self.slot(arg), e)
             if op == "&" and arg.type.get_canonical().kind == T.POINTER:
                 address = self.slot(arg)
                 if address:
@@ -518,6 +639,8 @@ class _Body:
                         return old
                 return None
             if op == "*" and (rec := _record(e)) is not None:
+                if e.type.get_canonical().kind == T.RECORD:
+                    return self.visit(arg)
                 if slot := self.slot(e):
                     return self.load(slot, e, rec)
                 return None
@@ -528,13 +651,11 @@ class _Body:
             left, right = children
             if op == "=" or kind == K.COMPOUND_ASSIGNMENT_OPERATOR:
                 return self.assign(e, unwrap(left), right)
+            if op == "+" and _record(e) is not None:
+                return self.position(self.indexed(left, right), e)
             a = self.visit(left)
             b = self.visit(right)
-            if (
-                op in ("+", "-")
-                and (rec := _record(e)) is not None
-                and (base := a or b)
-            ):
+            if op == "-" and (rec := _record(e)) is not None and (base := a or b):
                 # An offset is not another pointer to the same record.
                 return _Node(base.name + "[*]", rec, _extend(base, "[*]"))
             return None
@@ -551,37 +672,101 @@ class _Body:
                 self.external.add(val)
                 return val
             return None
-        if kind == K.IF_STMT:
-            cond, yes, *other = children
-            self.visit(cond)
-            saved = self.links.copy()
-            self.visit(yes)
-            if other:
-                self.check()
-                self.links = saved
-                self.visit(other[0])
-            else:
-                arm = list(yes.get_children()) if yes.kind == K.COMPOUND_STMT else [yes]
-                if arm and arm[-1].kind == K.RETURN_STMT:
-                    self.links = saved
-            return None
-        if kind in _LOOP:
-            self.loops.append(_Loop(self.links.copy()))
         for child in children:
             self.visit(child)
-        if kind in _LOOP:
-            loop = self.loops.pop()
-            self.endpoints(loop)
-            self.repeated(loop)
-            self.check()
         return None
+
+
+def _branches(yes: list[_Body], no: list[_Body]) -> list[_Body]:
+    # Preserve separate continuations for both arms. Bound the work even
+    # in functions with many independent tests. Keep the first state per
+    # set of links, alternating arms so neither crowds out the other.
+    paths = []
+    seen = set()
+    for pair in zip_longest(yes, no):
+        for body in pair:
+            if body:
+                key = frozenset(
+                    (slot, link.target)
+                    for slot, link in body.links.items()
+                    if link.stored or slot[0]
+                )
+                if key not in seen:
+                    paths.append(body)
+                    if len(paths) == _MAX_PATHS:
+                        return paths
+                    seen.add(key)
+    return paths
+
+
+def _run(paths: list[_Body], node: Cursor, exits: list[_Summary]) -> list[_Body]:
+    kind = node.kind
+    if kind == K.IF_STMT:
+        cond, yes, *other = node.get_children()
+        for b in paths:
+            b.visit(cond)
+        positive = _run([b.fork() for b in paths], yes, exits)
+        negative = _run(paths, other[0], exits) if other else paths
+        return _branches(positive, negative)
+    if kind == K.COMPOUND_STMT or kind in _LOOP:
+        if kind in _LOOP:
+            skip = [b.fork() for b in paths]
+            for b in paths:
+                b.loops.append(_Loop(b.links.copy()))
+        for child in node.get_children():
+            paths = _run(paths, child, exits)
+            if not paths:
+                break
+        if kind in _LOOP:
+            for b in paths:
+                loop = b.loops.pop()
+                b.endpoints(loop)
+                b.repeated(loop)
+                b.check()
+            return paths or skip
+        return paths
+    for b in paths:
+        b.visit(node)
+    if kind == K.RETURN_STMT:
+        exits.extend(b.summary for b in paths)
+        return []
+    if kind == K.CALL_EXPR and node.spelling in {
+        "abort",
+        "exit",
+        "_exit",
+        "_Exit",
+        "quick_exit",
+        "__builtin_unreachable",
+        "__builtin_trap",
+    }:
+        return []
+    return paths
 
 
 def analyze_shared_nodes(project: Project) -> list[SharedNodes]:
     analysis = _Analysis(project)
     for fn in project.functions:
-        body = _Body(analysis, fn)
-        body.visit(fn)
-        body.check()
-        analysis.summaries[symbol(fn)] = body.summary
+        exits: list[_Summary] = []
+        for block in fn.get_children():
+            if block.kind != K.COMPOUND_STMT:
+                continue
+            for b in _run([_Body(analysis, fn)], block, exits):
+                b.check()
+                exits.append(b.summary)
+        if exits:
+            # Use one possible store sequence at direct calls. Combining
+            # stores from mutually exclusive exits can fabricate a cycle.
+            summary = max(
+                exits, key=lambda s: sum(src is not None for src in s.stores.values())
+            )
+            for other in exits:
+                summary.writes.update(other.writes)
+                if other.stores == summary.stores:
+                    summary.returns.update(other.returns)
+            summary.indices = {
+                f"[{p.spelling}]": i
+                for i, p in enumerate(fn.get_arguments())
+                if p.spelling
+            }
+            analysis.summaries[symbol(fn)] = summary
     return analysis.results()

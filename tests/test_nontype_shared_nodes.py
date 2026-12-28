@@ -249,7 +249,7 @@ def test_secondary_index_via_output_parameter_and_erased_store(tmp_path: Path) -
     [result] = results
     assert isinstance(result, SharedNodes)
     assert result.kind == "sharing"
-    assert set(result.bindings) == {"rows[0]", "table.cells[*].entry"}
+    assert set(result.bindings) == {"rows[0]", "table.cells[1].entry"}
     assert results == [f for f in analyze(tmp_path, cc) if f.family == "shared_nodes"]
     args = [
         sys.executable,
@@ -261,7 +261,133 @@ def test_secondary_index_via_output_parameter_and_erased_store(tmp_path: Path) -
         "shared_nodes",
     ]
     output = subprocess.check_output(args, text=True)
-    assert "Bindings: rows[0], table.cells[*].entry" in output
+    assert "Bindings: rows[0], table.cells[1].entry" in output
     assert json.loads(subprocess.check_output([*args, "--json"]))[
         "findings"
     ] == json.loads(json.dumps([asdict(result)]))
+
+
+@pytest.mark.parametrize("address", ["&data[i]", "data + (i)", "i + data", "&i[data]"])
+def test_indexed_addresses_and_element_uses(tmp_path: Path, address: str) -> None:
+    [result] = shapes(
+        tmp_path,
+        f"""
+        int i = n % 2;
+        Node data[2] = {{0}};
+        a->left = {address};
+        ++data[i].value;
+        """,
+    )
+    assert result.kind == "sharing"
+    assert set(result.bindings) == {"data[i]", "a.left"}
+
+
+def test_distinct_indices_across_helper_calls(tmp_path: Path) -> None:
+    [result] = shapes(
+        tmp_path,
+        """
+        Node data[3]={0};
+        a->left=at(data,0);
+        b->right=at(data,1);
+        (*(data+1)).value++;
+        """,
+        "Node *at(Node *x, int index) { return x+index; }",
+    )
+    assert set(result.bindings) == {"data[1]", "b.right"}
+
+
+def test_unused_positions_and_one_past_end(tmp_path: Path) -> None:
+    assert (
+        shapes(
+            tmp_path,
+            """
+        Node data[4]={0};
+        set_bounds(a,data,4);
+        change(&data[3]);
+        """,
+            """
+        void set_bounds(Node *r, Node *p, int length) {
+            r->left = p + length;
+            r->right = &p[length];
+        }
+        void change(Node *p) { ++p->value; }
+        """,
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize(
+    "choice",
+    [
+        "if(n>1) a->left=b; else a->left=c;",
+        "if(n>1) a->left=c; else a->left=b;",
+        "if(n>1) a->left=b; else abort();",
+        "if(n>1) return 0; else a->left=b;",
+        "if(n>1) a->left=b; else { if(n==1) abort(); return 0; }",
+        "a->left=b; if(n>1) a->left=0;",
+    ],
+)
+def test_either_live_branch_can_complete_a_later_cycle(
+    tmp_path: Path, choice: str
+) -> None:
+    [result] = shapes(tmp_path, choice + " b->right=a;")
+    assert result.kind == "cycle"
+    assert set(result.bindings) == {"a.left", "b.right"}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "if(n>1) {a->left=b; abort();} else a->left=c; b->right=a;",
+        "if(n>1) a->left=b; else { b->right=c; } c->left=a;",
+        "if(n>1) a->left=b; else a->right=b; ++b->value;",
+        "if(n>1) a->left=b; else b->left=c; a->left=c; b->right=a;",
+        "choose(n,a,b); ++a->value;",
+    ],
+)
+def test_exclusive_links_do_not_combine(tmp_path: Path, body: str) -> None:
+    assert (
+        shapes(
+            tmp_path,
+            body,
+            """
+        void choose(int test, Node *x, Node *y) {
+            if (test) x->left=y;
+            else y->right=x;
+        }
+        """,
+        )
+        == []
+    )
+
+
+def test_primary_mutation_and_distinct_secondary_sites(tmp_path: Path) -> None:
+    [result] = shapes(
+        tmp_path,
+        """
+        Node data[2]={0};
+        unrelated(a);
+        retain(b,data);
+        later(b,data);
+        """,
+        """
+        void unrelated(Node *x) { x->value=7; }
+        void retain(Node *owner, Node *items) {
+            items[0].value=1;
+            owner->left=items+0;
+            for(int i=0;i<3;i++) ++items[0].value;
+            ++items[0].value;
+            owner->left=&items[1];
+            items[1].value++;
+        }
+        void later(Node *owner, Node *items) {
+            items[0].value=2;
+            owner->right=items+0;
+        }
+        """,
+    )
+    assert set(result.bindings) == {"items[0]", "owner.left"}
+    assert [e.location.function for e in result.evidence] == ["retain"] * 5 + ["later"]
+    assert "items[1]" in result.evidence[3].detail
+    assert "owner.right" in result.evidence[5].detail
