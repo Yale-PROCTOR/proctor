@@ -554,3 +554,362 @@ def test_output_helpers_keep_independent_pointed_slots(tmp_path: Path) -> None:
     )
     [finding] = analyze(tmp_path, cc)
     assert finding.bindings == ("Pair.view",)
+
+
+def test_conditional_key_transfer_and_owning_slot(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        memory="""
+        #include <stdlib.h>
+        char *check(char *p) { if (!p) abort(); return p; }
+        char *copy(char *s) { char *p=check(malloc(1)); *p=*s; return p; }
+        void release(char *p) { free(p); }
+        """,
+        client="""
+        #include <stdlib.h>
+        char *copy(char *);
+        void release(char *);
+        struct Cell { char *s; };
+        void save(struct Cell *cell, char *s, int duplicate) {
+            char *tmp = s;
+            if (duplicate) tmp = copy(tmp);
+            cell->s = tmp;
+        }
+        void discard(struct Cell *cell) { release(cell->s); }
+        int main(void) {
+            struct Cell c;
+            char *p = calloc(1,1);
+            save(&c, p, 1);
+            free(p);
+            discard(&c);
+            save(&c, malloc(1), 0);
+            discard(&c);
+        }
+        """,
+    )
+    [f] = analyze(tmp_path, cc)
+    assert (f.family, f.kind, f.bindings) == (
+        "ownership_transfer",
+        "argument",
+        ("save.s",),
+    )
+    assert f.evidence[-1].location.function == "discard"
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "e->key = dup ? clone(key) : key;",
+        "if (dup) e->key = clone(key); else e->key = key;",
+        "if (dup) key = clone(key); e->key = key;",
+    ],
+)
+def test_conditional_transfer_requires_cleanup(tmp_path: Path, statement: str) -> None:
+    source = """
+        #include <stdlib.h>
+        struct Entry { char *key; };
+        char *clone(char *s) { char *r = malloc(1); *r = *s; return r; }
+        void put(struct Entry *e, char *key, int dup) { STATEMENT }
+        int main(int argc, char **argv) {
+            struct Entry e;
+            put(&e, calloc(1,1), argc > 1);
+            CLEANUP
+        }
+        """.replace("STATEMENT", statement)
+    cc = database(tmp_path, unit=source.replace("CLEANUP", ""))
+    assert not analyze(tmp_path, cc)
+    cc = database(tmp_path, unit=source.replace("CLEANUP", "free(e.key);"))
+    [f] = analyze(tmp_path, cc)
+    assert (f.kind, f.bindings) == ("argument", ("put.key",))
+
+
+def test_distinct_heap_callers_can_retain_or_give_up_cleanup(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        main="""
+        #include <stdlib.h>
+        int run(char *p, int consume) {
+            int v = p[0];
+            if (consume) free(p);
+            return v;
+        }
+        int main(void) {
+            char *a = calloc(1,1);
+            run(a, 0);
+            free(a);
+            return run(calloc(1,1), 1);
+        }
+        """,
+    )
+    [f] = analyze(tmp_path, cc)
+    assert (f.kind, f.bindings) == ("argument", ("run.p",))
+    assert f.evidence[1].location.function == "main"
+
+
+def test_consumed_callback_return_groups_retained_alternatives(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        main="""
+        #include <stdlib.h>
+        struct State { char *a, *b; };
+        typedef char *(*Callback)(struct State *,int);
+        struct Handler { Callback read; };
+        void add(struct Handler *h, Callback fn) { h->read = fn; }
+        char *make(void) {return calloc(1,2);}
+        char *lookup(struct State *s, int mode) {
+            if (mode == 1) return s->a;
+            if (mode == 2) return s->b;
+            return make();
+        }
+        void release(char *p) { free(p); }
+        int main(int n, char **args) {
+            struct Handler h;
+            struct State s = {calloc(1,2), calloc(1,2)};
+            add(&h, lookup);
+            char *r = h.read(&s,n);
+            release(r);
+        }
+        """,
+    )
+    [f] = analyze(tmp_path, cc)
+    assert (f.kind, f.bindings) == ("return", ("lookup.return",))
+    assert [e.location.function for e in f.evidence] == ["lookup"] * 3 + ["main"]
+
+
+def test_return_must_be_consumed_and_still_attached(tmp_path: Path) -> None:
+    source = """
+        #include <stdlib.h>
+        struct State {char *value;};
+        char *choose(struct State *s, int use_old) {
+            if (!use_old) return malloc(80);
+            char *r=s->value;
+            DETACH
+            return r;
+        }
+        char *wrapper(struct State *s, int b) {return choose(s,b);}
+        int main(int argc, char **argv) {
+            struct State s = {malloc(80)};
+            char *result=wrapper(&s,argc>1);
+            DISPOSE
+        }
+        """
+    for detach, dispose in [("s->value=NULL;", "free(result);"), ("", "")]:
+        cc = database(
+            tmp_path, unit=source.replace("DETACH", detach).replace("DISPOSE", dispose)
+        )
+        assert not analyze(tmp_path, cc)
+    cc = database(
+        tmp_path, unit=source.replace("DETACH", "").replace("DISPOSE", "free(result);")
+    )
+    [f] = analyze(tmp_path, cc)
+    assert (f.kind, f.bindings) == ("return", ("choose.return",))
+
+
+def test_only_detaching_the_same_record_releases_the_old_field(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        unit="""
+        #include <stdlib.h>
+        struct Node { char *name; };
+        char *choose(struct Node *a, struct Node *b, int fresh) {
+            if (fresh) return malloc(10);
+            char *r=a->name;
+            b->name=NULL;
+            return r;
+        }
+        int main(int n, char **argv) {
+            struct Node a={malloc(1)}, b={NULL};
+            free(choose(&a,&b,n>1));
+        }
+        """,
+    )
+    [f] = analyze(tmp_path, cc)
+    assert (f.kind, f.bindings) == ("return", ("choose.return",))
+
+
+def test_unconditional_replacement_and_local_reuse(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        unit="""
+        #include <stdlib.h>
+        char *strdup(const char *);
+        struct State {char *label;};
+        void visit(char *);
+        void take(char *p) { free(p); }
+        char *allocate(void) { return calloc(1, 5); }
+        char *label(struct State *s) { return s->label; }
+        void process(char *input) {
+            input = strdup(input);
+            take(input);
+        }
+        char *create(struct State *s,int flag) {
+            char *p = label(s);
+            visit(p);
+            if (flag) p = allocate();
+            else p = malloc(5);
+            return p;
+        }
+        int main(int argc, char **argv) {
+            struct State s={argv[0]};
+            process(s.label);
+            take(create(&s,argc>1));
+        }
+        """,
+    )
+    results = analyze(tmp_path, cc)
+    assert {(f.kind, f.bindings) for f in results} == {
+        ("reuse", ("process.input",)),
+        ("reuse", ("create.p",)),
+    }
+    assert all(f.family == "ownership_transfer" for f in results)
+
+
+def test_independent_fresh_values_and_ordinary_moves_are_uniform(
+    tmp_path: Path,
+) -> None:
+    cc = database(
+        tmp_path,
+        unit="""
+        #include <stdlib.h>
+        struct Node { struct Node *next; };
+        struct Node *pop(struct Node **list);
+        struct Pool { struct Node *head; };
+        struct Node *new_or_pop(struct Pool *p) {
+            struct Node *r;
+            if (p->head) {
+                r = p->head;
+                p->head = r->next;
+            } else r=malloc(sizeof *r);
+            return r;
+        }
+        void dispose(char *p) { free(p); }
+        void reset(char *p, int flag) {
+            if(flag) {
+                dispose(p);
+                p = malloc(10);
+            }
+            dispose(p);
+            dispose(malloc(50));
+        }
+        int main(int n, char **args) {
+            struct Pool p={NULL};
+            free(new_or_pop(&p));
+            char *buf = malloc(20);
+            buf=realloc(buf, 40);
+            reset(buf, n>1);
+            buf=malloc(80);
+            dispose(buf);
+        }
+        """,
+    )
+    assert analyze(tmp_path, cc) == []
+
+
+def test_repaired_roles_and_forwards_stay_clear(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        unit="""
+        #include <stdlib.h>
+        char *strdup(const char *);
+        char *pass(char *p) {return p;}
+        struct Box { char *name; };
+        void consume(char *p) {free(p);}
+        void save(struct Box *out, char *in) {out->name = in;}
+        void copy(struct Box *out, char *in) {save(out,strdup(in));}
+        void release(struct Box *out) { consume(out->name); }
+        char *get(struct Box *out,int flag) {
+            if (flag) return strdup(out->name);
+            return malloc(5);
+        }
+        int main(int n, char **argv) {
+            struct Box b;
+            char *source = pass(argv[0]);
+            copy(&b, source);
+            consume(pass(get(&b,n)));
+            release(&b);
+            save(&b,malloc(3));
+            release(&b);
+        }
+        """,
+    )
+    assert analyze(tmp_path, cc) == []
+
+
+def test_cli_selects_transfer_without_fixed_storage(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        unit="""
+        #include <stdlib.h>
+        char *strdup(const char *);
+        void change(char *s) {s=strdup(s);free(s);}
+        int main(int n, char **argv) {
+            char *p="short";
+            if(n > 1) { p=malloc(10); free(p); }
+            change(argv[0]);
+        }
+        """,
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            CLI,
+            tmp_path,
+            "--compile-commands",
+            cc,
+            "--family",
+            "ownership_transfer",
+            "--json",
+        ],
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    [f] = json.loads(result.stdout)["findings"]
+    assert f["bindings"] == ["change.s"]
+    assert f["kind"] == "reuse"
+    assert [item.family for item in analyze(tmp_path, cc)] == [
+        "mixed_ownership",
+        "ownership_transfer",
+    ]
+
+
+@pytest.mark.parametrize(
+    "installation",
+    [
+        "s->text = view = malloc(20);",
+        "view = s->text = malloc(20);",
+        "s->text = malloc(20); view = s->text;",
+    ],
+)
+def test_local_borrowing_an_immediately_installed_value(
+    tmp_path: Path, installation: str
+) -> None:
+    source = """
+        #include <stdlib.h>
+        struct State { char *text; };
+        void show(char *);
+        void update(struct State *s, int replace) {
+            char *view = s->text;
+            show(view);
+            if (replace) {
+                free(s->text);
+                INSTALLATION
+            }
+            show(view);
+        }
+        int main(int argc, char **argv) {
+            struct State s = {malloc(10)};
+            update(&s, argc>1);
+            free(s.text);
+        }
+        """
+    cc = database(tmp_path, unit=source.replace("INSTALLATION", installation))
+    assert analyze(tmp_path, cc, families=("ownership_transfer",)) == []
+    cc = database(
+        tmp_path,
+        unit=source.replace(
+            "INSTALLATION", "view=malloc(20); show(view); s->text=view;"
+        ),
+    )
+    [f] = analyze(tmp_path, cc, families=("ownership_transfer",))
+    assert (f.kind, f.bindings) == ("reuse", ("update.view",))

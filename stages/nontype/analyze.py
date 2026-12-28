@@ -9,6 +9,7 @@ from analysis import (
     FAMILIES,
     AnalysisError,
     MixedOwnership,
+    OwnershipTransfer,
     analyze,
 )
 from analysis.project import Location
@@ -46,7 +47,7 @@ def main() -> None:
     print(f"Findings: {len(findings)}")
     for f in findings:
         print(f"\n{f.family} — {f.description}")
-        if isinstance(f, MixedOwnership):
+        if isinstance(f, (MixedOwnership, OwnershipTransfer)):
             print("  Bindings: " + ", ".join(f.bindings))
         else:
             print("  Regions: " + ", ".join(f.regions))
