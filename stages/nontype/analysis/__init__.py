@@ -10,6 +10,7 @@ from .interior import LOCAL, STORED, InteriorPointer, analyze_interiors
 from .mixed_ownership import MixedOwnership, analyze_mixed_ownership
 from .ownership_transfer import OwnershipTransfer, analyze_ownership_transfer
 from .project import AnalysisError, load_project
+from .shared_nodes import SharedNodes, analyze_shared_nodes
 
 __all__ = [
     "AnalysisError",
@@ -18,11 +19,16 @@ __all__ = [
     "InteriorPointer",
     "MixedOwnership",
     "OwnershipTransfer",
+    "SharedNodes",
     "analyze",
 ]
 
 type Finding = (
-    HeterogeneousAllocation | MixedOwnership | OwnershipTransfer | InteriorPointer
+    HeterogeneousAllocation
+    | MixedOwnership
+    | OwnershipTransfer
+    | InteriorPointer
+    | SharedNodes
 )
 FAMILIES = (
     HeterogeneousAllocation.family,
@@ -30,6 +36,7 @@ FAMILIES = (
     OwnershipTransfer.family,
     STORED,
     LOCAL,
+    SharedNodes.family,
 )
 
 
@@ -51,4 +58,6 @@ def analyze(
         findings.extend(analyze_ownership_transfer(source))
     if STORED in families or LOCAL in families:
         findings.extend(analyze_interiors(source, families))
+    if SharedNodes.family in families:
+        findings.extend(analyze_shared_nodes(source))
     return findings

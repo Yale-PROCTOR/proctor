@@ -1,0 +1,587 @@
+"""Track persistent sharing between field-sensitive paths to mutable records."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
+
+from clang.cindex import Cursor, CursorKind as K, TypeKind as T
+
+from .project import Evidence, Project, operator, symbol, unwrap
+
+
+@dataclass(frozen=True)
+class SharedNodes:
+    kind: str
+    description: str
+    bindings: tuple[str, ...]
+    evidence: tuple[Evidence, ...]
+    family: str = "shared_nodes"
+
+
+_ARRAY = {T.CONSTANTARRAY, T.INCOMPLETEARRAY, T.VARIABLEARRAY}
+_LOOP = {K.DO_STMT, K.WHILE_STMT, K.FOR_STMT}
+_RESULT = -1
+
+
+def _record(e: Cursor) -> str | None:
+    """A concrete record, a possible carrier (empty), or an unrelated type."""
+    t = e.type.get_canonical()
+    depth = 0
+    while t.kind == T.POINTER or t.kind in _ARRAY:
+        t = t.get_pointee() if t.kind == T.POINTER else t.element_type
+        depth += 1
+    if t.kind == T.RECORD and (depth or not t.is_const_qualified()):
+        return t.get_declaration().get_usr() if depth <= 1 else ""
+    if depth and t.kind == T.VOID:
+        return ""
+    return None
+
+
+# A summary path names a formal parameter and selectors relative to it.
+# Stores and returns are instantiated afresh for each caller.
+type Path = tuple[int, tuple[str, ...]]
+type Slot = tuple[_Node | None, str | Cursor]
+
+
+@dataclass(eq=False)
+class _Node:
+    """Object identity survives overwrites of the slot it was loaded from."""
+
+    name: str
+    record: str
+    path: Path | None = None
+    address: Slot | None = None
+
+
+@dataclass(frozen=True)
+class _Link:
+    target: _Node
+    at: Cursor
+    stored: bool
+
+
+@dataclass
+class _Summary:
+    stores: dict[Path, Path | None] = field(default_factory=dict)
+    returns: set[Path] = field(default_factory=set)
+    releases: set[int] = field(default_factory=set)
+    writes: set[int] = field(default_factory=set)
+
+
+def _name(slot: Slot) -> str:
+    owner, label = slot
+    if isinstance(label, Cursor):
+        return label.spelling
+    return owner.name + label
+
+
+def _extend(owner: _Node, label: str) -> Path | None:
+    if owner.path is None:
+        return None
+    index, steps = owner.path
+    return index, (*steps, label)
+
+
+def _path(fields: dict[Slot, _Link], start: _Node, end: _Node) -> list[Slot] | None:
+    """Direction relation, retaining a witness of reachability."""
+    todo = [(start, [])]
+    seen = set()
+    while todo:
+        node, path = todo.pop()
+        if node is end:
+            return path
+        if node not in seen:
+            seen.add(node)
+            for slot, link in fields.items():
+                if slot[0] is node:
+                    todo.append((link.target, [*path, slot]))
+    return None
+
+
+@dataclass
+class _Loop:
+    entry: dict[Slot, _Link]
+    advanced: dict[Slot, tuple[_Link, Cursor]] = field(default_factory=dict)
+    indices: set[str] = field(default_factory=set)
+
+
+class _Analysis:
+    def __init__(self, project: Project):
+        self.project = project
+        self.summaries: dict[str, _Summary] = {}
+        self.mutations: dict[str, dict[Cursor, Cursor]] = defaultdict(dict)
+        self.shared: list[tuple[str, Cursor | None, SharedNodes]] = []
+        self.groups: list[tuple[str, set[str], SharedNodes]] = []
+
+    def add(self, record: str, result: SharedNodes) -> None:
+        # Variable-index accesses to the same collection can expose many
+        # instances of the same retained relationship.
+        roles = {s.partition("[")[0] for s in result.bindings}
+        for key, members, earlier in self.groups:
+            if key == record and earlier.kind == result.kind and members & roles:
+                members.update(roles)
+                return
+        self.groups.append((record, roles, result))
+
+    def results(self) -> list[SharedNodes]:
+        # Other functions can mutate a retained record after the function
+        # that installed the two paths has returned. Read-only DAGs are fine.
+        for record, fn, result in self.shared:
+            if fn is None:
+                self.add(record, result)
+                continue
+            for writer, site in self.mutations[record].items():
+                if writer == fn:
+                    continue
+                loc = self.project.location(site, writer)
+                change = Evidence(loc, "Function modifies or releases this record type")
+                self.add(record, replace(result, evidence=(*result.evidence, change)))
+                break
+        return sorted(
+            (f for _, _, f in self.groups), key=lambda f: (f.evidence, f.kind)
+        )
+
+
+class _Body:
+    def __init__(self, analysis: _Analysis, fn: Cursor):
+        self.analysis = analysis
+        self.fn = fn
+        self.params = {arg: i for i, arg in enumerate(fn.get_arguments())}
+        self.links: dict[Slot, _Link] = {}
+        self.loops: list[_Loop] = []
+        self.summary = _Summary()
+        self.replaced: set[Path] = set()
+        self.external: set[_Node] = set()
+
+    def evidence(self, e: Cursor, detail: str) -> Evidence:
+        return Evidence(self.analysis.project.location(e, self.fn), detail)
+
+    def load(self, slot: Slot, e: Cursor, record: str) -> _Node:
+        owner, key = slot
+        if owner and ("++" in key or "--" in key):
+            # A pop consumes its slot. The next read of the same expression
+            # accesses a different element.
+            return _Node(_name(slot), record)
+        if slot in self.links:
+            val = self.links[slot].target
+            if not val.record:
+                val.record = record
+            return val
+        if owner and key.startswith("[") and (owner, "[…]") in self.links:
+            return self.links[owner, "[…]"].target
+        path = None
+        if owner:
+            path = _extend(owner, key)
+        elif key in self.params:
+            path = (self.params[key], ())
+        val = _Node(_name(slot), record, path)
+        self.links[slot] = _Link(val, e, False)
+        if not owner and (path or key.semantic_parent.kind == K.TRANSLATION_UNIT):
+            self.external.add(val)
+        return val
+
+    def mutate(self, val: _Node, e: Cursor) -> None:
+        if not val.record:
+            return
+        if val.path:
+            self.analysis.mutations[val.record][self.fn] = e
+            if not val.path[1]:
+                self.summary.writes.add(val.path[0])
+        # A subsequent clear need not erase sharing that has already
+        # been observed during a mutation.
+        # A write through *out passes the result back to the caller. The
+        # caller's actual destination determines if that link is retained.
+        slots = [
+            s
+            for s, link in self.links.items()
+            if s[0] and s[1] != "*" and link.target is val
+        ]
+        if len(slots) > 1:
+            self.sharing(val, slots, e)
+
+    def store(self, slot: Slot, val: _Node | None, e: Cursor) -> None:
+        owner, key = slot
+        old = self.links.pop(slot, None)
+        if owner and (dst := _extend(owner, key)):
+            self.replaced.add(dst)
+            self.summary.stores.pop(dst, None)
+            if val is None:
+                self.summary.stores[dst] = None
+            elif val.path and dst[0] != val.path[0]:
+                self.summary.stores[dst] = val.path
+        if owner:
+            self.mutate(owner, e)
+        if not val:
+            return
+        if old and self.loops and slot in self.loops[-1].entry:
+            for (base, _), edge in self.links.items():
+                if base is old.target and edge.target is val:
+                    self.loops[-1].advanced[slot] = edge, e
+                    break
+        self.links[slot] = _Link(val, e, True)
+
+    def returning(self, val: _Node) -> None:
+        if val.path:
+            index, steps = val.path
+            # A return of a detached subtree or an element popped from a
+            # stack cannot be read again by following its old path.
+            if any(
+                (index, steps[:j]) in self.replaced for j in range(1, len(steps) + 1)
+            ):
+                return
+            if not any("++" in s or "--" in s for s in steps):
+                self.summary.returns.add(val.path)
+        else:
+            # A constructor can install a fresh node and return it too.
+            for (owner, key), link in self.links.items():
+                if owner and link.target is val and (dst := _extend(owner, key)):
+                    self.summary.stores[dst] = (_RESULT, ())
+
+    def release(self, val: _Node, e: Cursor) -> None:
+        self.mutate(val, e)
+        self.forget_fields(val)
+        if val.path and not val.path[1]:
+            self.summary.releases.add(val.path[0])
+
+    def forget_fields(self, val: _Node) -> None:
+        self.links = {s: link for s, link in self.links.items() if s[0] is not val}
+
+    def endpoints(self, loop: _Loop) -> None:
+        # A cached endpoint is reachable from the front of the chain even
+        # when that chain has no shared incoming links. Both ends advance
+        # across iterations, with at least one appending through a link.
+        for end, (edge, at) in loop.advanced.items():
+            if not edge.stored:
+                continue
+            for front, (other, step) in loop.advanced.items():
+                if front == end or (
+                    other is edge and at.location.offset > step.location.offset
+                ):
+                    continue
+                a, b = loop.entry[front].target, loop.entry[end].target
+                if not a.record or _path(loop.entry, a, b) is None:
+                    continue
+                first, last = _name(front), _name(end)
+                self.analysis.add(
+                    a.record,
+                    SharedNodes(
+                        "endpoints",
+                        "Independently advanced endpoints of one chain",
+                        (first, last),
+                        (
+                            self.evidence(
+                                loop.entry[end].at, f"{last} reachable from {first}"
+                            ),
+                            self.evidence(at, f"Advance {last} to an installed node"),
+                            self.evidence(step, f"Advance {first} along the chain"),
+                        ),
+                    ),
+                )
+
+    def repeated(self, loop: _Loop) -> None:
+        # Storing the same loop-invariant value in varying slots creates
+        # sharing even when the syntax contains just one assignment.
+        initial = {link.target for link in loop.entry.values()}
+        for slot, link in list(self.links.items()):
+            owner, key = slot
+            if (
+                not owner
+                or not link.stored
+                or link.target not in initial
+                or slot in loop.entry
+            ):
+                continue
+            for idx in sorted(loop.indices):
+                if f"[{idx}]" in _name(slot):
+                    label = (
+                        key.replace(f"[{idx}]", "[…]")
+                        if f"[{idx}]" in key
+                        else key + " (other iteration)"
+                    )
+                    self.links[owner, label] = link
+                    break
+
+    def sharing(
+        self, target: _Node, slots: list[Slot], at: Cursor | None = None
+    ) -> None:
+        if not any(self.links[s].stored for s in slots):
+            return
+        names, evidence = self.witness(slots)
+        if at:
+            evidence += (self.evidence(at, "Record modified or released"),)
+        result = SharedNodes(
+            "sharing", "Multiple retained paths to a mutable record", names, evidence
+        )
+        self.analysis.shared.append((target.record, None if at else self.fn, result))
+
+    def check(self, returned: _Node | None = None) -> None:
+        # Resolve shape only after the ordered overwrites. A rotation can
+        # temporarily expose two paths to a middle subtree between stores.
+        incoming: dict[_Node, list[Slot]] = defaultdict(list)
+        cyclic = set()
+        for slot, edge in self.links.items():
+            owner, key = slot
+            if not owner:
+                continue
+            target = edge.target
+            if not target.record:
+                continue
+            if key != "*" and not (not edge.stored and key == "[*]"):
+                incoming[target].append(slot)
+            if not edge.stored or target in cyclic:
+                continue
+            path = _path(self.links, target, owner)
+            if path is not None:
+                cyclic.update(s[0] for s in (*path, slot))
+                names, evidence = self.witness([*path, slot])
+                self.analysis.add(
+                    target.record,
+                    SharedNodes("cycle", "Stored links form a cycle", names, evidence),
+                )
+        # Intersection of two paths is witnessed by their first common
+        # node. Ignore additional local names used for ordinary traversal.
+        # Other functions can observe paths through parameters and returned
+        # owners. Temporary local copies made while growing a table die here.
+        roots = self.external | ({returned} if returned else set())
+        for target, slots in incoming.items():
+            if len(slots) < 2:
+                continue
+            if not all(self.links[s].stored for s in slots):
+                if target in cyclic:
+                    continue
+                if all(s[0] is slots[0][0] and s[1].startswith("[") for s in slots):
+                    # An element shift can leave a stale copy in a vacated
+                    # slot. Require two stores or direct mutation evidence.
+                    continue
+            live = [
+                s
+                for s in slots
+                if any(_path(self.links, r, s[0]) is not None for r in roots)
+            ]
+            if len(live) > 1:
+                self.sharing(target, live)
+
+    def witness(
+        self, slots: list[Slot]
+    ) -> tuple[tuple[str, ...], tuple[Evidence, ...]]:
+        return (
+            tuple(_name(s) for s in slots),
+            tuple(
+                self.evidence(
+                    self.links[s].at,
+                    f"{_name(s)} points to {self.links[s].target.name}"
+                    if _name(s) != self.links[s].target.name
+                    else f"Record at {_name(s)}",
+                )
+                for s in slots
+            ),
+        )
+
+    def follow(self, val: _Node, label: str) -> Slot:
+        if val.address and label == "*":
+            return val.address
+        return (val, label)
+
+    def call(self, e: Cursor) -> _Node | None:
+        args = [self.visit(arg) for arg in e.get_arguments()]
+        fn = e.referenced
+        if (
+            fn
+            and fn.spelling in {"free", "realloc", "reallocarray"}
+            and args
+            and args[0]
+        ):
+            val = args[0]
+            if fn.spelling == "free":
+                self.release(val, e)
+            else:
+                self.mutate(val, e)
+        summary = self.analysis.summaries.get(symbol(fn)) if fn else None
+        record = _record(e)
+        result = _Node(f"{e.spelling}()", record) if record is not None else None
+
+        def resolve(path: Path) -> _Node | None:
+            index, tail = path
+            val = (
+                result
+                if index == _RESULT
+                else args[index]
+                if index < len(args)
+                else None
+            )
+            for label in tail:
+                if val is None:
+                    break
+                val = self.load(self.follow(val, label), e, "")
+            return val
+
+        if summary:
+            for i in summary.writes:
+                if i < len(args) and args[i]:
+                    self.mutate(args[i], e)
+            for i in summary.releases:
+                if i < len(args) and args[i]:
+                    self.release(args[i], e)
+            for (index, tail), src in summary.stores.items():
+                val = resolve(src) if src else None
+                owner = resolve((index, tail[:-1]))
+                if owner:
+                    self.store(self.follow(owner, tail[-1]), val, e)
+            if record is not None and len(summary.returns) == 1:
+                return resolve(next(iter(summary.returns)))
+        return result
+
+    def slot(self, e: Cursor) -> Slot | None:
+        if e.kind == K.DECL_REF_EXPR and e.referenced:
+            return (None, e.referenced)
+        if e.kind == K.MEMBER_REF_EXPR:
+            base = self.visit(next(e.get_children()))
+            if base:
+                return base, "." + e.spelling
+        if e.kind == K.ARRAY_SUBSCRIPT_EXPR:
+            arr, index = e.get_children()
+            base = self.visit(arr)
+            self.visit(index)
+            if base:
+                label = "".join(t.spelling for t in index.get_tokens())
+                return base, f"[{label}]"
+        if e.kind == K.UNARY_OPERATOR and operator(e) == "*":
+            base = self.visit(next(e.get_children()))
+            if base:
+                return self.follow(base, "*")
+        return None
+
+    def assign(self, e: Cursor, target: Cursor, source: Cursor) -> _Node | None:
+        val = self.visit(source)
+        dst = (None, target) if target.kind == K.VAR_DECL else self.slot(target)
+        if dst:
+            owner, key = dst
+            record = _record(target)
+            if record is not None and target.type.get_canonical().kind == T.POINTER:
+                if val is not None and not val.record:
+                    val.record = record
+                if val is not None and val.name.endswith("()"):
+                    val.name = _name(dst)
+                self.store(dst, val, e)
+            elif owner and key == "*" and record:
+                # Whole-record overwrite invalidates the old outgoing links.
+                self.forget_fields(owner)
+            elif owner:
+                self.mutate(owner, e)
+        return val
+
+    def visit(self, node: Cursor) -> _Node | None:
+        e = unwrap(node)
+        kind = e.kind
+        if kind == K.CALL_EXPR:
+            return self.call(e)
+        if kind in (K.MEMBER_REF_EXPR, K.DECL_REF_EXPR, K.ARRAY_SUBSCRIPT_EXPR):
+            if (
+                kind == K.MEMBER_REF_EXPR
+                and e.referenced
+                and e.referenced.is_anonymous()
+            ):
+                return self.visit(next(e.get_children()))
+            rec = _record(e)
+            if rec is not None:
+                slot = self.slot(e)
+                if slot:
+                    return self.load(slot, e, rec)
+            elif kind != K.DECL_REF_EXPR:
+                for child in e.get_children():
+                    self.visit(child)
+            return None
+        children = list(e.get_children())
+        if kind == K.VAR_DECL:
+            if children and children[-1].kind.is_expression():
+                self.assign(e, e, children[-1])
+            return None
+        if kind == K.UNARY_OPERATOR:
+            op = operator(e)
+            arg = unwrap(children[0])
+            if op == "&" and arg.type.get_canonical().kind == T.POINTER:
+                address = self.slot(arg)
+                if address:
+                    return _Node("&" + _name(address), "", address=address)
+            if op in ("++", "--"):
+                slot = self.slot(arg)
+                if slot:
+                    owner, _ = slot
+                    if owner:
+                        self.mutate(owner, e)
+                    if self.loops:
+                        self.loops[-1].indices.add(_name(slot))
+                    if (rec := _record(arg)) is not None:
+                        old = self.load(slot, e, rec)
+                        self.store(slot, _Node(_name(slot), rec), e)
+                        return old
+                return None
+            if op == "*" and (rec := _record(e)) is not None:
+                if slot := self.slot(e):
+                    return self.load(slot, e, rec)
+                return None
+            val = self.visit(arg)
+            return val if op == "&" else None
+        if kind in (K.BINARY_OPERATOR, K.COMPOUND_ASSIGNMENT_OPERATOR):
+            op = operator(e)
+            left, right = children
+            if op == "=" or kind == K.COMPOUND_ASSIGNMENT_OPERATOR:
+                return self.assign(e, unwrap(left), right)
+            a = self.visit(left)
+            b = self.visit(right)
+            if (
+                op in ("+", "-")
+                and (rec := _record(e)) is not None
+                and (base := a or b)
+            ):
+                # An offset is not another pointer to the same record.
+                return _Node(base.name + "[*]", rec, _extend(base, "[*]"))
+            return None
+        if kind == K.RETURN_STMT:
+            val = self.visit(children[0]) if children else None
+            if val:
+                self.returning(val)
+            self.check(val)
+            return None
+        if kind == K.CONDITIONAL_OPERATOR:
+            _, yes, no = [self.visit(c) for c in children]
+            if yes and no and yes.path and no.path and yes.path[0] == no.path[0]:
+                val = _Node("conditional()", yes.record)
+                self.external.add(val)
+                return val
+            return None
+        if kind == K.IF_STMT:
+            cond, yes, *other = children
+            self.visit(cond)
+            saved = self.links.copy()
+            self.visit(yes)
+            if other:
+                self.check()
+                self.links = saved
+                self.visit(other[0])
+            else:
+                arm = list(yes.get_children()) if yes.kind == K.COMPOUND_STMT else [yes]
+                if arm and arm[-1].kind == K.RETURN_STMT:
+                    self.links = saved
+            return None
+        if kind in _LOOP:
+            self.loops.append(_Loop(self.links.copy()))
+        for child in children:
+            self.visit(child)
+        if kind in _LOOP:
+            loop = self.loops.pop()
+            self.endpoints(loop)
+            self.repeated(loop)
+            self.check()
+        return None
+
+
+def analyze_shared_nodes(project: Project) -> list[SharedNodes]:
+    analysis = _Analysis(project)
+    for fn in project.functions:
+        body = _Body(analysis, fn)
+        body.visit(fn)
+        body.check()
+        analysis.summaries[symbol(fn)] = body.summary
+    return analysis.results()

@@ -11,6 +11,7 @@ from analysis import (
     InteriorPointer,
     MixedOwnership,
     OwnershipTransfer,
+    SharedNodes,
     analyze,
 )
 from analysis.project import Location
@@ -48,7 +49,9 @@ def main() -> None:
     print(f"Findings: {len(findings)}")
     for f in findings:
         print(f"\n{f.family} — {f.description}")
-        if isinstance(f, (MixedOwnership, OwnershipTransfer, InteriorPointer)):
+        if isinstance(
+            f, (MixedOwnership, OwnershipTransfer, InteriorPointer, SharedNodes)
+        ):
             print("  Bindings: " + ", ".join(f.bindings))
         else:
             print("  Regions: " + ", ".join(f.regions))
