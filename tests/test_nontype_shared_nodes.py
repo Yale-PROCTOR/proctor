@@ -170,12 +170,13 @@ def test_dag_observed_before_teardown(tmp_path: Path) -> None:
     assert len(result.evidence) == 3
 
 
-def test_shared_chain_and_repeated_stores(tmp_path: Path) -> None:
+@pytest.mark.parametrize("step", ["i++", "i += 1", "++i"])
+def test_shared_chain_and_repeated_stores(tmp_path: Path, step: str) -> None:
     [result] = shapes(
         tmp_path,
-        """
+        f"""
         Node *roots[8];
-        for(int i=0;i<8;i++) roots[i]=c;
+        for(int i=0;i<8;{step}) roots[i]=c;
         roots[4]->value=7;
         return roots[5]->value;
         """,
@@ -296,6 +297,50 @@ def test_distinct_indices_across_helper_calls(tmp_path: Path) -> None:
     assert set(result.bindings) == {"data[1]", "b.right"}
 
 
+@pytest.mark.parametrize(
+    ("step", "access"),
+    [
+        ("i++", "++data[i].value"),
+        ("++i", "++at(data,i)->value"),
+        ("i += 1", "++data[i].value"),
+        ("--i", "++data[i].value"),
+        ("i -= 1", "++at(data,i)->value"),
+    ],
+)
+def test_index_update_distinguishes_old_and_new_positions(
+    tmp_path: Path, step: str, access: str
+) -> None:
+    assert (
+        shapes(
+            tmp_path,
+            f"""
+            Node data[3]={{0}};
+            int i=1;
+            a->left=data+i;
+            {step};
+            {access};
+            """,
+            "Node *at(Node *data, int i) { return &data[i]; }",
+        )
+        == []
+    )
+
+
+def test_index_update_keeps_stored_alias(tmp_path: Path) -> None:
+    [result] = shapes(
+        tmp_path,
+        """
+        Node data[3]={0};
+        int i=0;
+        a->left=data+i;
+        ++i;
+        ++a->left->value;
+        """,
+    )
+    assert result.kind == "sharing"
+    assert set(result.bindings) == {"data[i]", "a.left"}
+
+
 def test_unused_positions_and_one_past_end(tmp_path: Path) -> None:
     assert (
         shapes(
@@ -326,6 +371,8 @@ def test_unused_positions_and_one_past_end(tmp_path: Path) -> None:
         "if(n>1) return 0; else a->left=b;",
         "if(n>1) a->left=b; else { if(n==1) abort(); return 0; }",
         "a->left=b; if(n>1) a->left=0;",
+        "a->left=n>1 ? b : c;",
+        "a->left=n>1 ? 0 : b;",
     ],
 )
 def test_either_live_branch_can_complete_a_later_cycle(
@@ -334,6 +381,65 @@ def test_either_live_branch_can_complete_a_later_cycle(
     [result] = shapes(tmp_path, choice + " b->right=a;")
     assert result.kind == "cycle"
     assert set(result.bindings) == {"a.left", "b.right"}
+
+
+@pytest.mark.parametrize(
+    "effect",
+    [
+        "if(k) ++x->value; else ++y->value;",
+        "if(!k) ++y->value; else ++x->value;",
+        "if(k) ++x->value; else *y=(Node){0};",
+    ],
+)
+def test_equal_link_states_keep_possible_writes(tmp_path: Path, effect: str) -> None:
+    [result] = shapes(
+        tmp_path,
+        "a->left=c; b->right=c; edit(a,c,n>1);",
+        f"void edit(Node *x, Node *y, int k) {{ {effect} }}",
+    )
+    assert result.kind == "sharing"
+    assert "edit" in result.evidence[-1].detail
+
+
+@pytest.mark.parametrize(
+    "effect",
+    [
+        "if(k) x->left=y; else x->left=z;",
+        "if(!k) x->left=z; else x->left=y;",
+        "if(k) { x->left=y; return; } x->left=z;",
+        "x->left=k ? y : z;",
+    ],
+)
+def test_helper_alternatives_reach_the_caller(tmp_path: Path, effect: str) -> None:
+    [result] = shapes(
+        tmp_path,
+        "choose(a,c,b,n>1); b->right=a;",
+        f"void choose(Node *x,Node *y,Node *z,int k) {{ {effect} }}",
+    )
+    assert result.kind == "cycle"
+    assert set(result.bindings) == {"a.left", "b.right"}
+
+
+def test_helper_return_alternatives_reach_an_assignment(tmp_path: Path) -> None:
+    [result] = shapes(
+        tmp_path,
+        "Node *link=choose(c,b,n>1); a->left=link; b->right=a;",
+        "Node *choose(Node *x,Node *y,int k) { return k ? x : y; }",
+    )
+    assert result.kind == "cycle"
+    assert set(result.bindings) == {"a.left", "b.right"}
+
+
+@pytest.mark.parametrize("effect", ["x->left=0", "free(x)"])
+def test_conditional_clear_or_release_keeps_the_other_path(
+    tmp_path: Path, effect: str
+) -> None:
+    [result] = shapes(
+        tmp_path,
+        "a->left=b; if(maybe(a,n>1)) return 0; b->right=a;",
+        f"int maybe(Node *x, int k) {{ if(k) {{ {effect}; }} return k; }}",
+    )
+    assert result.kind == "cycle"
 
 
 @pytest.mark.parametrize(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from collections.abc import Hashable
 from copy import copy
 from dataclasses import dataclass, field, replace
 from itertools import zip_longest
@@ -74,12 +75,20 @@ class _Summary:
     writes: set[int] = field(default_factory=set)
     indices: dict[str, int] = field(default_factory=dict)
 
+    def effects(self) -> Hashable:
+        # Even clearing an absent field matters when a caller has set it.
+        return (
+            tuple(self.stores.items()),
+            frozenset(self.returns),
+            frozenset(self.releases),
+        )
+
 
 def _name(slot: Slot) -> str:
     owner, label = slot
     if isinstance(label, Cursor):
         return label.spelling
-    return owner.name + label
+    return owner.name + label.partition("@")[0]
 
 
 def _extend(owner: _Node, label: str) -> Path | None:
@@ -87,10 +96,6 @@ def _extend(owner: _Node, label: str) -> Path | None:
         return None
     index, steps = owner.path
     return index, (*steps, label)
-
-
-def _index(expr: Cursor) -> str:
-    return "[" + "".join(t.spelling for t in unwrap(expr).get_tokens()) + "]"
 
 
 def _path(fields: dict[Slot, _Link], start: _Node, end: _Node) -> list[Slot] | None:
@@ -154,7 +159,7 @@ def _witnesses(candidates: dict[SharedNodes, bool]) -> SharedNodes:
 class _Analysis:
     def __init__(self, project: Project):
         self.project = project
-        self.summaries: dict[str, _Summary] = {}
+        self.summaries: dict[str, list[_Summary]] = {}
         self.mutations: dict[str, dict[Cursor, Cursor]] = defaultdict(dict)
         self.shared: list[tuple[str, Cursor | None, SharedNodes]] = []
         self.groups: dict[tuple[str, str], list[_Group]] = defaultdict(list)
@@ -205,6 +210,7 @@ class _Body:
         self.fn = fn
         self.params = {arg: i for i, arg in enumerate(fn.get_arguments())}
         self.links: dict[Slot, _Link] = {}
+        self.versions: dict[Cursor, int] = {}
         self.loops: list[_Loop] = []
         self.summary = _Summary()
         self.replaced: set[Path] = set()
@@ -213,6 +219,7 @@ class _Body:
     def fork(self) -> _Body:
         branch = copy(self)
         branch.links = self.links.copy()
+        branch.versions = self.versions.copy()
         branch.loops = [
             _Loop(loop.entry, loop.advanced.copy(), loop.indices.copy())
             for loop in self.loops
@@ -368,11 +375,7 @@ class _Body:
                 continue
             for idx in sorted(loop.indices):
                 if f"[{idx}]" in _name(slot):
-                    label = (
-                        key.replace(f"[{idx}]", "[…]")
-                        if f"[{idx}]" in key
-                        else key + " (other iteration)"
-                    )
+                    label = "[…]" if f"[{idx}]" in key else key + " (other iteration)"
                     self.links[owner, label] = link
                     break
 
@@ -471,10 +474,11 @@ class _Body:
             return val.address
         return (val, label)
 
-    def call(self, e: Cursor) -> _Node | None:
+    def call(
+        self, e: Cursor, fn: Cursor | None, summary: _Summary | None
+    ) -> _Node | None:
         actuals = list(e.get_arguments())
         args = [self.visit(arg) for arg in actuals]
-        fn = e.referenced
         if (
             fn
             and fn.spelling in {"free", "realloc", "reallocarray"}
@@ -486,7 +490,6 @@ class _Body:
                 self.release(val, e)
             else:
                 self.mutate(val, e)
-        summary = self.analysis.summaries.get(symbol(fn)) if fn else None
         record = _record(e)
         result = _Node(f"{e.spelling}()", record) if record is not None else None
 
@@ -497,7 +500,7 @@ class _Body:
                 and (i := summary.indices.get(label)) is not None
                 and i < len(actuals)
             ):
-                return _index(actuals[i])
+                return self.index(actuals[i])
             return label
 
         def resolve(path: Path) -> _Node | None:
@@ -535,6 +538,24 @@ class _Body:
                     result.record = record
         return result
 
+    def index(self, expr: Cursor) -> str:
+        expr = unwrap(expr)
+        name = "".join(t.spelling for t in expr.get_tokens())
+        # Keep old array elements reachable through their stored aliases.
+        # The suffix distinguishes slots without changing the source spelling
+        # shown as evidence.
+        version = (
+            self.versions.get(expr.referenced, 0) if expr.kind == K.DECL_REF_EXPR else 0
+        )
+        return f"[{name}]@{version}" if version else f"[{name}]"
+
+    def advance(self, slot: Slot) -> None:
+        owner, key = slot
+        if self.loops:
+            self.loops[-1].indices.add(_name(slot))
+        if not owner:
+            self.versions[key] = self.versions.get(key, 0) + 1
+
     def indexed(self, left: Cursor, right: Cursor) -> Slot | None:
         # C accepts both i[a] and a[i], and both i+a and a+i.
         if left.type.get_canonical().kind in _ARRAY | {T.POINTER}:
@@ -544,7 +565,7 @@ class _Body:
         base = self.visit(array)
         self.visit(index)
         if base:
-            return base, _index(index)
+            return base, self.index(index)
         return None
 
     def position(self, slot: Slot | None, e: Cursor) -> _Node | None:
@@ -571,30 +592,44 @@ class _Body:
                 return self.follow(base, "*")
         return None
 
-    def assign(self, e: Cursor, target: Cursor, source: Cursor) -> _Node | None:
-        val = self.visit(source)
+    def assign(self, e: Cursor, target: Cursor, val: _Node | None) -> None:
         dst = (None, target) if target.kind == K.VAR_DECL else self.slot(target)
-        if dst:
-            owner, key = dst
-            record = _record(target)
-            if record is not None and target.type.get_canonical().kind == T.POINTER:
-                if val is not None and not val.record:
-                    val.record = record
-                if val is not None and val.name.endswith("()"):
-                    val.name = _name(dst)
-                self.store(dst, val, e)
-            elif owner and key == "*" and record:
-                # Whole-record overwrite invalidates the old outgoing links.
+        if not dst:
+            return
+        owner, key = dst
+        record = _record(target)
+        if record is not None and target.type.get_canonical().kind == T.POINTER:
+            if val is not None and not val.record:
+                val.record = record
+            if val is not None and val.name.endswith("()"):
+                val.name = _name(dst)
+            self.store(dst, val, e)
+            return
+        if owner:
+            self.mutate(owner, e)
+            if key == "*" and record:
+                # Whole-record overwrites invalidate outgoing links.
                 self.forget_fields(owner)
-            elif owner:
-                self.mutate(owner, e)
-        return val
+        if e.kind == K.COMPOUND_ASSIGNMENT_OPERATOR and operator(e) in ("+=", "-="):
+            self.advance(dst)
+        elif not owner:
+            self.versions.pop(key, None)
 
-    def visit(self, node: Cursor) -> _Node | None:
+    def visit(
+        self, node: Cursor, others: list[tuple[_Body, _Node | None]] | None = None
+    ) -> _Node | None:
+        # Statements and their assignment/return chains can carry several
+        # states. Inside a larger expression use just the preferred outcome.
         e = unwrap(node)
         kind = e.kind
         if kind == K.CALL_EXPR:
-            return self.call(e)
+            fn = e.referenced
+            choices = self.analysis.summaries.get(symbol(fn)) if fn else None
+            if choices and others is not None:
+                for summary in choices[1:]:
+                    b = self.fork()
+                    others.append((b, b.call(e, fn, summary)))
+            return self.call(e, fn, choices[0] if choices else None)
         if kind in (K.MEMBER_REF_EXPR, K.DECL_REF_EXPR, K.ARRAY_SUBSCRIPT_EXPR):
             if (
                 kind == K.MEMBER_REF_EXPR
@@ -612,9 +647,16 @@ class _Body:
                     self.visit(child)
             return None
         children = list(e.get_children())
-        if kind == K.VAR_DECL:
+        op = operator(e) if kind == K.BINARY_OPERATOR else None
+        if kind in (K.VAR_DECL, K.COMPOUND_ASSIGNMENT_OPERATOR) or op == "=":
             if children and children[-1].kind.is_expression():
-                self.assign(e, e, children[-1])
+                target = e if kind == K.VAR_DECL else unwrap(children[0])
+                val = self.visit(children[-1], others)
+                self.assign(e, target, val)
+                if others:
+                    for b, v in others:
+                        b.assign(e, target, v)
+                return val
             return None
         if kind == K.UNARY_OPERATOR:
             op = operator(e)
@@ -631,12 +673,11 @@ class _Body:
                     owner, _ = slot
                     if owner:
                         self.mutate(owner, e)
-                    if self.loops:
-                        self.loops[-1].indices.add(_name(slot))
                     if (rec := _record(arg)) is not None:
                         old = self.load(slot, e, rec)
                         self.store(slot, _Node(_name(slot), rec), e)
                         return old
+                    self.advance(slot)
                 return None
             if op == "*" and (rec := _record(e)) is not None:
                 if e.type.get_canonical().kind == T.RECORD:
@@ -646,11 +687,8 @@ class _Body:
                 return None
             val = self.visit(arg)
             return val if op == "&" else None
-        if kind in (K.BINARY_OPERATOR, K.COMPOUND_ASSIGNMENT_OPERATOR):
-            op = operator(e)
+        if kind == K.BINARY_OPERATOR:
             left, right = children
-            if op == "=" or kind == K.COMPOUND_ASSIGNMENT_OPERATOR:
-                return self.assign(e, unwrap(left), right)
             if op == "+" and _record(e) is not None:
                 return self.position(self.indexed(left, right), e)
             a = self.visit(left)
@@ -660,12 +698,18 @@ class _Body:
                 return _Node(base.name + "[*]", rec, _extend(base, "[*]"))
             return None
         if kind == K.RETURN_STMT:
-            val = self.visit(children[0]) if children else None
-            if val:
-                self.returning(val)
-            self.check(val)
+            val = self.visit(children[0], others) if children else None
+            for b, value in [(self, val), *(others or ())]:
+                if value:
+                    b.returning(value)
+                b.check(value)
             return None
         if kind == K.CONDITIONAL_OPERATOR:
+            if others is not None and _record(e) is not None:
+                self.visit(children[0])
+                b = self.fork()
+                others.append((b, b.visit(children[2])))
+                return self.visit(children[1])
             _, yes, no = [self.visit(c) for c in children]
             if yes and no and yes.path and no.path and yes.path[0] == no.path[0]:
                 val = _Node("conditional()", yes.record)
@@ -677,38 +721,45 @@ class _Body:
         return None
 
 
-def _branches(yes: list[_Body], no: list[_Body]) -> list[_Body]:
-    # Preserve separate continuations for both arms. Bound the work even
-    # in functions with many independent tests. Keep the first state per
-    # set of links, alternating arms so neither crowds out the other.
-    paths = []
-    seen = set()
-    for pair in zip_longest(yes, no):
-        for body in pair:
-            if body:
-                key = frozenset(
-                    (slot, link.target)
-                    for slot, link in body.links.items()
-                    if link.stored or slot[0]
-                )
-                if key not in seen:
-                    paths.append(body)
-                    if len(paths) == _MAX_PATHS:
-                        return paths
-                    seen.add(key)
-    return paths
+def _branches(paths: list[_Body]) -> list[_Body]:
+    # Writes are possible effects. Stores and releases must stay on their
+    # own paths so a conditional clear cannot remove a live caller link.
+    seen = {}
+    for b in paths:
+        links = frozenset(
+            (slot, link.target, link.stored, link.position)
+            for slot, link in b.links.items()
+            if link.stored or slot[0]
+        )
+        key = links, b.summary.effects(), frozenset(b.versions.items())
+        if key in seen:
+            seen[key].summary.writes.update(b.summary.writes)
+        elif len(seen) < _MAX_PATHS:
+            seen[key] = b
+    return list(seen.values())
+
+
+def _evaluate(paths: list[_Body], node: Cursor) -> list[_Body]:
+    continuations = []
+    for b in paths:
+        others: list[tuple[_Body, _Node | None]] = []
+        b.visit(node, others)
+        continuations.append(b)
+        continuations.extend(other for other, _ in others)
+    return _branches(continuations) if len(continuations) > len(paths) else paths
 
 
 def _run(paths: list[_Body], node: Cursor, exits: list[_Summary]) -> list[_Body]:
     kind = node.kind
     if kind == K.IF_STMT:
         cond, yes, *other = node.get_children()
-        for b in paths:
-            b.visit(cond)
+        paths = _evaluate(paths, cond)
         positive = _run([b.fork() for b in paths], yes, exits)
         negative = _run(paths, other[0], exits) if other else paths
-        return _branches(positive, negative)
-    if kind == K.COMPOUND_STMT or kind in _LOOP:
+        return _branches(
+            [b for pair in zip_longest(positive, negative) for b in pair if b]
+        )
+    if kind in (K.COMPOUND_STMT, K.DECL_STMT) or kind in _LOOP:
         if kind in _LOOP:
             skip = [b.fork() for b in paths]
             for b in paths:
@@ -725,8 +776,7 @@ def _run(paths: list[_Body], node: Cursor, exits: list[_Summary]) -> list[_Body]
                 b.check()
             return paths or skip
         return paths
-    for b in paths:
-        b.visit(node)
+    paths = _evaluate(paths, node)
     if kind == K.RETURN_STMT:
         exits.extend(b.summary for b in paths)
         return []
@@ -754,19 +804,19 @@ def analyze_shared_nodes(project: Project) -> list[SharedNodes]:
                 b.check()
                 exits.append(b.summary)
         if exits:
-            # Use one possible store sequence at direct calls. Combining
-            # stores from mutually exclusive exits can fabricate a cycle.
-            summary = max(
-                exits, key=lambda s: sum(src is not None for src in s.stores.values())
-            )
-            for other in exits:
-                summary.writes.update(other.writes)
-                if other.stores == summary.stores:
-                    summary.returns.update(other.returns)
-            summary.indices = {
+            indices = {
                 f"[{p.spelling}]": i
                 for i, p in enumerate(fn.get_arguments())
                 if p.spelling
             }
-            analysis.summaries[symbol(fn)] = summary
+            choices = {}
+            for s in exits:
+                summary = choices.setdefault(s.effects(), s)
+                summary.writes.update(s.writes)
+                summary.indices = indices
+            analysis.summaries[symbol(fn)] = sorted(
+                choices.values(),
+                key=lambda s: sum(src is not None for src in s.stores.values()),
+                reverse=True,
+            )[:_MAX_PATHS]
     return analysis.results()
