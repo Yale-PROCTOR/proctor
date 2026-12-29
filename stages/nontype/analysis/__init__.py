@@ -10,6 +10,7 @@ from .escaping_global_borrows import (
     EscapingGlobalBorrow,
     analyze_escaping_global_borrows,
 )
+from .fork import ForkCall, analyze_fork
 from .heterogeneous_allocation import (
     Finding as HeterogeneousAllocation,
     analyze_allocations,
@@ -32,6 +33,7 @@ __all__ = [
     "EscapingGlobalBorrow",
     "FAMILIES",
     "Finding",
+    "ForkCall",
     "IncompatibleFunctionPointers",
     "IntegerToPointer",
     "InteriorPointer",
@@ -53,6 +55,7 @@ type Finding = (
     | IntegerToPointer
     | Variadic
     | IncompatibleFunctionPointers
+    | ForkCall
 )
 FAMILIES = (
     HeterogeneousAllocation.family,
@@ -66,6 +69,7 @@ FAMILIES = (
     IntegerToPointer.family,
     Variadic.family,
     IncompatibleFunctionPointers.family,
+    ForkCall.family,
 )
 
 
@@ -99,4 +103,6 @@ def analyze(
         findings.extend(analyze_variadic(source))
     if IncompatibleFunctionPointers.family in families:
         findings.extend(analyze_incompatible_function_pointers(source))
+    if ForkCall.family in families:
+        findings.extend(analyze_fork(source))
     return findings
