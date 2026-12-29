@@ -72,6 +72,7 @@ class _Ref:
     path: Path
     shifted: bool = False
     address: bool = False
+    table: Path | None = None
 
 
 @dataclass
@@ -204,7 +205,8 @@ class _Body:
         self.active: dict[Path, _Use] = {}
         self.entries: dict[tuple[Cursor, int], _Use] = {}
         self.groups: dict[Path, list[_Use]] = defaultdict(list)
-        self.positions: dict[Path, dict[Path, _Use]] = {}
+        self.positions: dict[Path, dict[_Ref, _Use]] = {}
+        self.slot_writes: dict[Path, int] = {}
         self.replacements: set[tuple[Path, Cursor]] = set()
         self.time = 0
 
@@ -215,7 +217,10 @@ class _Body:
         src = self.alias.get(ref.path)
         if src:
             return _Ref(
-                src.path, ref.shifted or src.shifted, ref.address or src.address
+                src.path,
+                ref.shifted or src.shifted,
+                ref.address or src.address,
+                ref.table or src.table,
             )
         return ref
 
@@ -263,10 +268,13 @@ class _Body:
         self.positions.pop(dst, None)
         if self.entries:
             self.entries = {k: v for k, v in self.entries.items() if v.path != dst}
-        if not src:
+        if not src or (src.table and not src.address):
             self.alias.pop(dst, None)
             self.active.pop(dst, None)
             if self.analysis.local and not _persistent(dst[-1]):
+                if src:
+                    # A loaded pointer denotes the pointee, not the slot.
+                    self.alias[dst] = _Ref(dst, table=src.table)
                 # Even a null initial value may become a cursor after a loop edge.
                 self.use(_Ref(dst))
             return
@@ -288,7 +296,9 @@ class _Body:
                 if orig.shifted:
                     row.move = e
                     if orig.address or src.shifted:
-                        self.positions[dst] = {orig.path: row}
+                        self.positions[dst] = {_Ref(orig.path): row}
+                elif src.table and src.address:
+                    self.positions[dst] = {src: row}
 
     def entry_table(self, ref: _Ref) -> Cursor | None:
         origin = self.origin(ref)
@@ -387,7 +397,12 @@ class _Body:
             end = max((*reads, *writes), default=0)
             if not end:
                 continue
-            for base, row in positions.items():
+            for origin, row in positions.items():
+                # A table of independent pointers need not be borrowed
+                # across iterations unless the loop changes its slots.
+                base = origin.table or origin.path
+                if origin.table and self.slot_writes.get(base, 0) <= start:
+                    continue
                 if row.start <= start or prev in self.groups[base]:
                     continue
                 self.groups[base].append(
@@ -395,7 +410,7 @@ class _Body:
                         path,
                         start,
                         row.born,
-                        row.move,
+                        row.move or row.born,
                         reads,
                         writes,
                         end,
@@ -529,6 +544,7 @@ class _Body:
         write: bool = False,
         address: bool = False,
         through: str = "",
+        load: bool = False,
     ) -> _Ref | None:
         e = unwrap(node)
         kind = e.kind
@@ -545,7 +561,7 @@ class _Body:
         if kind == K.VAR_DECL:
             if children:
                 init = children[-1]
-                src = self.visit(init)
+                src = self.visit(init, load=True)
                 if e.type.get_canonical().kind == T.POINTER:
                     self.assign((e,), src, e)
                     if self.fresh(init):
@@ -559,11 +575,12 @@ class _Body:
                 children[0], address=True, through=through if address else effect
             )
             if base:
+                origin = self.origin(base)
                 # A field address in an indexed slot borrows the array,
                 # even when the slot is accessed through a temporary.
                 if (
                     address
-                    and self.origin(base).shifted
+                    and origin.shifted
                     and e.type.get_canonical().kind != T.POINTER
                 ):
                     return _Ref(base.path, True)
@@ -578,23 +595,36 @@ class _Body:
                     member = self.analysis.fields.setdefault(
                         symbol(e.referenced), e.referenced
                     )
-                    return _Ref(self.origin(base).path + (member,))
+                    table = origin.table if address else None
+                    return _Ref(origin.path + (member,), table=table)
                 self.access(base, e, write)
             return None
         if kind == K.ARRAY_SUBSCRIPT_EXPR:
             ref = self.visit(children[0], through=effect)
             self.visit(children[1])
+            element = e.type.get_canonical()
             if (
                 self.analysis.local
                 and through
                 and ref
-                and e.type.get_canonical().kind == T.POINTER
+                and element.kind == T.POINTER
                 and (index := integer_constant(children[1])) is not None
             ):
                 self.use_entry(ref, index, through, e)
-            if address and ref and e.type.get_canonical().kind != T.POINTER:
+            if address and ref and element.kind != T.POINTER:
                 return _Ref(ref.path, True)
             self.access(ref, e, write)
+            if (
+                self.analysis.local
+                and ref
+                and element.kind == T.POINTER
+                and element.get_pointee().kind == T.RECORD
+            ):
+                table = self.origin(ref).path
+                if write:
+                    self.slot_writes[table] = self.time
+                elif load or (address and not through):
+                    return _Ref(ref.path, table=table)
             return None
         if kind == K.UNARY_OPERATOR:
             op = operator(e)
@@ -612,7 +642,7 @@ class _Body:
             )
             if op == "&":
                 if ref:
-                    return _Ref(ref.path, ref.shifted, True)
+                    return _Ref(ref.path, ref.shifted, True, ref.table)
             elif op == "*":
                 self.access(ref, e, write)
             elif op in ("++", "--") and ref:
@@ -624,7 +654,7 @@ class _Body:
             left, right = children
             mut = op == "=" or kind == K.COMPOUND_ASSIGNMENT_OPERATOR
             a = self.visit(left, mut, through=through if op in ("+", "-") else "")
-            b = self.visit(right)
+            b = self.visit(right, load=op == "=" and a is not None)
             if op == "=" and a:
                 self.assign(a.path, b, e)
                 if self.fresh(right):

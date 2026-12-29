@@ -327,25 +327,53 @@ def test_pointer_array_without_overlapping_mutation(tmp_path: Path, body: str) -
 
 
 @pytest.mark.parametrize(
-    "body",
+    ("storage", "body"),
     [
-        """
-        struct Cell *cur = &q->cells[i];
-        if (cur->keep) link = &cur->next;
-        else *link = cur->next;
-        """,
-        """
-        if (!q->cells[i].keep) *link = q->cells[i].next;
-        else link = &q->cells[i].next;
-        """,
+        (
+            "struct Cell *cells",
+            """
+            struct Cell *cur = &q->cells[i];
+            if (cur->keep) link = &cur->next;
+            else *link = cur->next;
+            """,
+        ),
+        (
+            "struct Cell *cells",
+            """
+            if (!q->cells[i].keep) *link = q->cells[i].next;
+            else link = &q->cells[i].next;
+            """,
+        ),
+        (
+            "struct Cell **cells",
+            """
+            struct Cell *cur = q->cells[i];
+            if (!cur->keep) {
+                *link = cur->next;
+                q->cells[i] = 0;
+            } else link = &cur->next;
+            """,
+        ),
+        (
+            "struct Cell **cells",
+            """
+            if (q->cells[i]->keep) link = &q->cells[i]->next;
+            else {
+                *link = q->cells[i]->next;
+                q->cells[i] = 0;
+            }
+            """,
+        ),
     ],
 )
-def test_loop_carries_link_to_previous_array_element(tmp_path: Path, body: str) -> None:
+def test_loop_carries_link_to_previous_array_element(
+    tmp_path: Path, storage: str, body: str
+) -> None:
     [finding] = positions(
         tmp_path,
         f"""
         struct Cell {{ int next, keep; }};
-        struct Queue {{ int head; struct Cell *cells; }};
+        struct Queue {{ int head; {storage}; }};
         static void remove_dead(struct Queue *q) {{
             int *link = &q->head;
             while (*link >= 0) {{
@@ -363,6 +391,39 @@ def test_loop_carries_link_to_previous_array_element(tmp_path: Path, body: str) 
     assert {"q.cells", "link"}.issubset(finding.bindings)
     assert any("next iteration" in e.detail for e in finding.evidence)
     assert any("Write through link" in e.detail for e in finding.evidence)
+
+
+@pytest.mark.parametrize(
+    "update",
+    [
+        "cur->keep = 0;",
+        "cur->keep = 0; *link = 1;",
+        "other[i] = 0;",
+        "cells[i] = 0; link = &head;",
+    ],
+)
+def test_no_carried_link_into_unchanged_or_reset_pointer_table(
+    tmp_path: Path, update: str
+) -> None:
+    assert not positions(
+        tmp_path,
+        f"""
+        struct Cell {{ int next, keep; }};
+        int main(void) {{
+            struct Cell vals[2] = {{0}};
+            struct Cell *cells[2], *other[2];
+            cells[0] = vals;
+            cells[1] = vals + 1;
+            int head = 0, *link = &head;
+            for (int i = 0; i < 2; ++i) {{
+                struct Cell *cur = cells[i];
+                *link = cur->next;
+                link = &cur->next;
+                {update}
+            }}
+        }}
+        """,
+    )
 
 
 def test_nullable_previous_position_and_pointer_array(tmp_path: Path) -> None:
