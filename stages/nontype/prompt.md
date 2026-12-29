@@ -12,6 +12,8 @@ algorithms and edge cases. Keep changes local to what the repair needs.
 Resolve the underlying problem. Never silence a detector by hiding casts,
 moving unchanged operations through opaque helpers, deleting cleanup or
 special-casing tests. A genuine ownership change can move a release.
+Keep cleanup calls explicit. Implicit calls from compiler-specific
+`cleanup` attributes can disappear during translation.
 If evidence looks misleading, check it against the code before editing.
 
 Edit only C sources and headers (`.c` and `.h`). Keep build definitions,
