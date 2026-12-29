@@ -459,13 +459,57 @@ def test_only_free_the_value_read_from_an_address(tmp_path: Path) -> None:
     }
 
 
+def test_shared_header_with_different_include_paths(tmp_path: Path) -> None:
+    (tmp_path / "client").mkdir()
+    (tmp_path / "buffer.h").write_text(
+        "struct Buffer { char *data; char *cursor; };\n"
+        "void init(struct Buffer *, char *, int);\n"
+    )
+    cc = database(
+        tmp_path,
+        provider="""
+        #include <buffer.h>
+        #include <stdlib.h>
+        void init(struct Buffer *b, char *input, int copy) {
+            b->data = copy ? malloc(8) : input;
+            b->cursor = b->data;
+        }
+        """,
+        consumer="""
+        #include "client/../buffer.h"
+        #include <stdlib.h>
+        int main(int argc, char **argv) {
+            struct Buffer b;
+            char fixed[8];
+            init(&b, fixed, argc > 1);
+            if (!b.data) return 1;
+            ++b.cursor;
+            *b.cursor = 'a';
+            if (argc > 1) free(b.data);
+        }
+        """,
+    )
+    # The first include is relative to the compiler's working directory.
+    provider, consumer = json.loads(cc.read_text())
+    provider["arguments"].append("-I.")
+    cc.write_text(json.dumps([provider, consumer]))
+    assert {(f.family, f.bindings) for f in analyze(tmp_path, cc)} == {
+        ("mixed_ownership", ("Buffer.data", "init.input")),
+        ("ownership_transfer", ("init.input",)),
+        ("stored_interior", ("data", "cursor")),
+    }
+
+
 def test_separate_declarations_and_array_parameters(tmp_path: Path) -> None:
+    (tmp_path / "other").mkdir()
+    for name in ("local.h", "other/local.h"):
+        (tmp_path / name).write_text("struct Local { char *name; };\n")
     cc = database(
         tmp_path,
         a="""
+        #include "local.h"
         void observe(char *);
         void work(void);
-        struct Local { char *name; };
         int main(void) {
             struct Local item = {"literal"};
             observe(item.name);
@@ -473,8 +517,8 @@ def test_separate_declarations_and_array_parameters(tmp_path: Path) -> None:
         }
         """,
         b="""
+        #include "other/local.h"
         #include <stdlib.h>
-        struct Local { char *name; };
         void discard(char data[]) { free(data); }
         void work(void) {
             struct Local item = {malloc(10)};

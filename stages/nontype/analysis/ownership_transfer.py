@@ -42,8 +42,7 @@ def _pointer(node: Cursor) -> bool:
 
 
 def _field(node: Cursor) -> str:
-    field = node.referenced
-    return f"field:{field.location.file}:{field.location.offset}"
+    return f"field:{symbol(node.referenced)}"
 
 
 def _place(node: Cursor) -> tuple[Cursor, ...]:

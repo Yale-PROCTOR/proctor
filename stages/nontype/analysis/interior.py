@@ -59,12 +59,6 @@ def _name(path: Path) -> str:
     return ".".join(d.spelling for d in path)
 
 
-def _key(decl: Cursor) -> str:
-    if decl.kind == K.FIELD_DECL:
-        return f"{decl.location.file}:{decl.location.offset}"
-    return symbol(decl)
-
-
 def _persistent(decl: Cursor) -> bool:
     return (
         decl.kind == K.FIELD_DECL
@@ -135,7 +129,7 @@ class _Analysis:
         roots: set[str] = set()
         for store, function in self.stores:
             owner, view = store.owner[-1], store.view[-1]
-            base, key = _key(owner), _key(view)
+            base, key = symbol(owner), symbol(view)
             if base == key:
                 continue
             if not (store.shifted or key in self.motion or store.embedded):
@@ -149,7 +143,7 @@ class _Analysis:
             # A saved position may be the origin for the next position.
             # Keep the entire chain together across constructors and copies.
             if store.owner == store.view[:-1]:
-                base = _key(view.semantic_parent)
+                base = symbol(view.semantic_parent)
             if store.embedded or base in self.owned:
                 roots.add(base)
             group = {}
@@ -209,7 +203,7 @@ class _Body:
 
     def owned(self, path: Path) -> None:
         self.owners[path[-1]].add(path)
-        self.analysis.owned.add(_key(path[-1]))
+        self.analysis.owned.add(symbol(path[-1]))
 
     def use(self, ref: _Ref) -> _Use:
         if ref.path not in self.active:
@@ -227,7 +221,8 @@ class _Body:
                 self.summary.writes.add((self.params[root[0]], root[1:]))
             if self.analysis.stored and _persistent(root[-1]):
                 self.analysis.written.setdefault(
-                    _key(root[-1]), self.evidence(e, f"Write through {_name(ref.path)}")
+                    symbol(root[-1]),
+                    self.evidence(e, f"Write through {_name(ref.path)}"),
                 )
         if self.analysis.local:
             row = self.use(ref)
@@ -239,7 +234,7 @@ class _Body:
         self.alias[ref.path] = _Ref(orig.path, True, orig.address)
         if self.analysis.stored and _persistent(ref.path[-1]):
             self.analysis.motion.setdefault(
-                _key(ref.path[-1]),
+                symbol(ref.path[-1]),
                 self.evidence(e, f"{_name(ref.path)} advances within the storage"),
             )
         if self.analysis.local:
@@ -300,14 +295,14 @@ class _Body:
                     ]
                     if others:
                         for owner in others:
-                            if _key(root[0]) in self.analysis.owned:
+                            if symbol(root[0]) in self.analysis.owned:
                                 self.owned(owner)
                             self.analysis.stores.append(
                                 (_Store(owner, dst, e, src.shifted, False), self.fn)
                             )
                     elif (
                         root[0].kind == K.VAR_DECL
-                        and _key(root[0]) in self.analysis.owned
+                        and symbol(root[0]) in self.analysis.owned
                     ):
                         self.analysis.stores.append(
                             (_Store(root, dst, e, src.shifted, False), self.fn)
@@ -450,7 +445,7 @@ class _Body:
                     # Header fields in two translation units have different
                     # libclang cursors even when they refer to the same slot.
                     member = self.analysis.fields.setdefault(
-                        _key(e.referenced), e.referenced
+                        symbol(e.referenced), e.referenced
                     )
                     return _Ref(self.origin(base).path + (member,))
                 self.access(base, e, write)
@@ -510,7 +505,7 @@ class _Body:
                     self.summary.returns.add(
                         (self.params[orig.path[0]], orig.path[1:], orig.shifted)
                     )
-                elif _key(orig.path[-1]) in self.analysis.owned:
+                elif symbol(orig.path[-1]) in self.analysis.owned:
                     self.summary.allocates = True
             elif self.fresh(children[0]):
                 self.summary.allocates = True

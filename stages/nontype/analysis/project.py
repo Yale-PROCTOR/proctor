@@ -50,13 +50,28 @@ class Project:
 
     def location(self, node: Cursor, function: Cursor) -> Location:
         loc = node.location
-        path = Path(loc.file.name).resolve().relative_to(self.root, walk_up=True)
+        path = _source_path(loc.file).relative_to(self.root, walk_up=True)
         return Location(str(path), loc.line, loc.column, function.spelling)
 
 
+def _source_path(file: cindex.File) -> Path:
+    # Clang resolves relative include paths in the compilation command's
+    # working directory, which can differ between translation units.
+    real_path = cindex.conf.lib.clang_File_tryGetRealPathName
+    real_path.restype = cindex._CXString
+    real_path.errcheck = cindex._CXString.from_result
+    path = real_path(file)
+    return Path(path) if path else Path(file.name).resolve()
+
+
 def symbol(node: Cursor) -> str:
-    """Keep each translation unit's private definitions separate."""
+    """Identify shared declarations while keeping private definitions separate."""
     usr = node.get_usr()
+    if node.kind == CursorKind.FIELD_DECL:
+        # Separate records can share a field USR. Match only declarations
+        # from the same file, regardless of how each caller includes it.
+        loc = node.location
+        return f"{_source_path(loc.file)}:{loc.offset}:{usr}"
     if node.linkage == LinkageKind.INTERNAL:
         return f"{node.translation_unit.spelling}:{usr}"
     return usr

@@ -106,10 +106,6 @@ class _Flow:
 
     def binding(self, decl: Cursor) -> str:
         key = symbol(decl)
-        # Unrelated types in separate translation units can have the same
-        # field USR. Use the original field declaration, shared via headers.
-        if decl.kind == K.FIELD_DECL:
-            key = f"{decl.location.file}:{decl.location.offset}:{key}"
         self.bindings[key] = decl
         return key
 
