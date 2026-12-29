@@ -2,6 +2,10 @@
 
 from pathlib import Path
 
+from .escaping_global_borrows import (
+    EscapingGlobalBorrow,
+    analyze_escaping_global_borrows,
+)
 from .heterogeneous_allocation import (
     Finding as HeterogeneousAllocation,
     analyze_allocations,
@@ -14,6 +18,7 @@ from .shared_nodes import SharedNodes, analyze_shared_nodes
 
 __all__ = [
     "AnalysisError",
+    "EscapingGlobalBorrow",
     "FAMILIES",
     "Finding",
     "InteriorPointer",
@@ -29,6 +34,7 @@ type Finding = (
     | OwnershipTransfer
     | InteriorPointer
     | SharedNodes
+    | EscapingGlobalBorrow
 )
 FAMILIES = (
     HeterogeneousAllocation.family,
@@ -37,6 +43,7 @@ FAMILIES = (
     STORED,
     LOCAL,
     SharedNodes.family,
+    EscapingGlobalBorrow.family,
 )
 
 
@@ -60,4 +67,6 @@ def analyze(
         findings.extend(analyze_interiors(source, families))
     if SharedNodes.family in families:
         findings.extend(analyze_shared_nodes(source))
+    if EscapingGlobalBorrow.family in families:
+        findings.extend(analyze_escaping_global_borrows(source))
     return findings
