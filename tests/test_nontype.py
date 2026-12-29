@@ -30,6 +30,9 @@ FAMILIES = [
     "ownership_transfer",
     "interior_pointers",
     "shared_nodes",
+    "escaping_global_borrows",
+    "conflicting_pointer_arguments",
+    "integer_to_pointer",
 ]
 
 # Replace host tools and the namespace boundary. The separate sandbox test
@@ -159,7 +162,10 @@ selected = checks if initial or case in ("tie","empty") else []
 if case=="clean":
     selected=[]
 if case=="cross":
-    selected = { -1:["stored_interior"], 0:["shared_nodes"] }.get(n, [])
+    selected = {
+        -1: ["stored_interior", "escaping_global_borrows"],
+        0: ["shared_nodes", "conflicting_pointer_arguments", "integer_to_pointer"],
+    }.get(n, [])
 if case=="partial" and n>=0:
     selected = [["stored_interior"],["local_cursor"],[]][n]
 if case=="worse" and n>=0:
@@ -262,8 +268,9 @@ def test_validates_and_publishes_only_c_edits(tmp_path: Path, case: str) -> None
     assert out.status == "success", out.error
     assert out.metrics["outcome"] == "transformed"
     assert out.metrics["selected_candidate"] == "attempt-0"
-    assert out.metrics["baseline"]["findings_count"] == 6
-    assert out.metrics["baseline"]["findings_by_family"]["interior_pointers"] == 2
+    expected = {name: 2 if name == "interior_pointers" else 1 for name in FAMILIES}
+    assert out.metrics["baseline"]["findings_count"] == sum(expected.values())
+    assert out.metrics["baseline"]["findings_by_family"] == expected
     assert out.metrics["findings_count"] == 0
     assert out.metrics["repair_attempts"] == 0
     assert out.config_used["families"] == out.metadata["families"] == FAMILIES
@@ -323,18 +330,24 @@ def test_new_family_appears_in_repair_prompt(tmp_path: Path) -> None:
     out = invoke(tmp_path, "cross")
     assert out.status == "success", out.error
     a, b = out.metrics["attempts"]
-    assert a["prompt_families"] == ["interior_pointers"]
-    assert b["prompt_families"] == ["shared_nodes"]
-    assert out.prompts[0].id == "nontype.interior_pointers"
-    assert a["findings_count"] == 1 and b["findings_count"] == 0
+    assert a["prompt_families"] == ["interior_pointers", "escaping_global_borrows"]
+    assert b["prompt_families"] == [
+        "shared_nodes",
+        "conflicting_pointer_arguments",
+        "integer_to_pointer",
+    ]
+    assert out.prompts[0].id == "nontype.interior_pointers.escaping_global_borrows"
+    assert a["findings_count"] == 3 and b["findings_count"] == 0
     first = (tmp_path / "logs/attempt-0/prompt.md").read_text()
     repair = (tmp_path / "logs/attempt-1/prompt.md").read_text()
-    assert "## Interior" in first and "## Shared nodes" not in first
-    assert "## Shared nodes" in repair and "## Interior" not in repair
-    assert (
-        "evidence for shared_nodes" in repair
-        and "evidence for stored_interior" in first
-    )
+    for name in FAMILIES:
+        section = (STAGE / f"{name}.md").read_text().strip()
+        assert (section in first) == (name in a["prompt_families"])
+        assert (section in repair) == (name in b["prompt_families"])
+    assert "evidence for stored_interior" in first
+    assert "evidence for escaping_global_borrows" in first
+    for name in b["prompt_families"]:
+        assert f"evidence for {name}" in repair
 
 
 def test_no_findings_needs_no_opencode(tmp_path: Path) -> None:

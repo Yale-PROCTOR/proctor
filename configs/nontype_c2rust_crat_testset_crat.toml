@@ -28,6 +28,9 @@ families = [
   "ownership_transfer",
   "interior_pointers",
   "shared_nodes",
+  "escaping_global_borrows",
+  "conflicting_pointer_arguments",
+  "integer_to_pointer",
 ]
 model = "openrouter/openai/gpt-6.2-sol"
 max_repair_attempts = 2

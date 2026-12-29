@@ -32,10 +32,16 @@ def test_nontype_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     )
     (original / "main.c").write_text(
         """
+        #include <stdint.h>
         #include <stdlib.h>
         #include <stdio.h>
         typedef struct Node { struct Node *next; } Node;
+        static int *counter(void) { static int n; ++n; return &n; }
+        static void increment(const int *in, int *out) { *out = *in + 1; }
         int main(void) {
+            int value = *counter();
+            increment(&value, &value);
+            if ((void *)(uintptr_t)value == NULL) return 1;
             Node *a = calloc(1, sizeof(Node)), *b = calloc(1, sizeof(Node));
             a->next = b;
             b->next = a;
@@ -54,7 +60,13 @@ def test_nontype_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     )
     project = tmp_path / "project"
     shutil.copytree(original, project)
-    sandbox = Sandbox(tmp_path, original, ("shared_nodes",), "driver")
+    checks = (
+        "shared_nodes",
+        "escaping_global_borrows",
+        "conflicting_pointer_arguments",
+        "integer_to_pointer",
+    )
+    sandbox = Sandbox(tmp_path, original, checks, "driver")
     probe = f"""
         test "$PWD" = /project
         test -z "$UNRELATED_API_KEY"
@@ -75,7 +87,10 @@ def test_nontype_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
             + """
             test "$MOCK_API_KEY" = for-provider
             touch "$HOME/session"
-            nontype analyze | grep -q 'shared_nodes'
+            findings=$(nontype analyze)
+            for check in ${NONTYPE_CHECKS//,/ }; do
+                grep -q "$check" <<< "$findings"
+            done
             echo '#include <stdio.h>' > main.c
             echo 'int main(void) { puts("driver"); return 0; }' >> main.c
             nontype analyze | grep -q 'Findings: 0'
@@ -111,13 +126,13 @@ def test_nontype_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         ],
         check=True,
     )
-    for source, expected in ((original, 1), (project, 0)):
+    for source, expected in ((original, checks), (project, ())):
         result = sandbox.run(
             source, ["nontype", "validate"], capture_output=True, check=True
         )
         report = json.loads(result.stdout)
         assert report["build_exit"] == report["test_exit"] == 0
-        assert len(report["findings"]) == expected
+        assert [f["family"] for f in report["findings"]] == list(expected)
         assert report["tests"]["successes_count"] == 2
     (project / "aux.c").write_text("int main(void) { return 1; }")
     result = sandbox.run(

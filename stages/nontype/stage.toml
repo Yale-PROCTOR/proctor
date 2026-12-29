@@ -1,5 +1,5 @@
 id = "nontype"
-version = "0.8.0"
+version = "0.9.0"
 description = "Analyze and restructure C pointer relationships before C2Rust, using one session and the supplied C tests."
 exec = ["uv", "run", "--project", "../..", "python3", "main.py"]
 
@@ -10,6 +10,15 @@ c_project = "required"
 c_project = true
 
 [config]
-families = { type = "array", default = ["heterogeneous_allocation", "mixed_ownership", "ownership_transfer", "interior_pointers", "shared_nodes"], doc = "Enabled C analyses in prompt order. interior_pointers covers stored interior pointers and local cursors." }
+families = { type = "array", default = [
+  "heterogeneous_allocation",
+  "mixed_ownership",
+  "ownership_transfer",
+  "interior_pointers",
+  "shared_nodes",
+  "escaping_global_borrows",
+  "conflicting_pointer_arguments",
+  "integer_to_pointer",
+], doc = "Enabled C analyses in prompt order. interior_pointers covers stored interior pointers and local cursors." }
 model = { type = "string", default = "openrouter/openai/gpt-6.2-sol", doc = "OpenCode provider/model identifier" }
 max_repair_attempts = { type = "integer", default = 2, doc = "Additional attempts for a failed C build, failed tests or remaining findings. Zero disables repair." }
