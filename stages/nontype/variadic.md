@@ -19,6 +19,10 @@ functions such as `printf`, `snprintf` and `open` are allowed.
   arguments are still available and keeping shared work in fixed-arity
   helpers. For a custom format language, keep the parser and supply a
   typed argument sequence. Preserve runtime formats and argument order.
+  For mixed types, prefer a struct with separate fields initialized at
+  the call site. Keep an explicit tag if the consumer needs one. Avoid
+  introducing untagged unions or encoding unrelated types in integer
+  or `void *` slots.
 
 Evaluate side effects once, including those of unused arguments. Check
 whether copied lists are consumed independently for sizing and writing.
