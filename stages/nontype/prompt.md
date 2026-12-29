@@ -12,13 +12,14 @@ algorithms and edge cases. Keep changes local to what the repair needs.
 Resolve the underlying problem. Never silence a detector by hiding casts,
 moving unchanged operations through opaque helpers, deleting cleanup or
 special-casing tests. A genuine ownership change can move a release.
-If evidence looks misleading, inspect the code and explain any remaining
-finding that cannot be resolved without breaking behavior.
+If evidence looks misleading, check it against the code before editing.
 
 Edit only C sources and headers (`.c` and `.h`). Keep build definitions,
 supplied tests, resources and expected results intact. If an executable
 contains its own checks, adapt their calls only as needed and preserve
-every assertion. Use the commands below from the project root.
+every assertion. You may use basic command-line utilities to inspect
+and edit files. For validation, use only the following commands from
+the project root.
 
 - Run `nontype analyze` to see the current findings. Rerunning it after
   related changes and before finishing is recommended. It checks every
@@ -26,6 +27,8 @@ every assertion. Use the commands below from the project root.
 - `nontype build` compiles the C executables in /tmp/nontype-build.
 - `nontype test` builds and runs the supplied tests.
 
+Do not run debuggers or sanitizers, invoke compilers directly, create
+custom test harnesses or run translation stages.
+
 Independent validation repeats the build, analyses and tests on a fresh
-copy. Briefly report your changes, the invariants preserved and any
-remaining problems. Do not run translation stages.
+copy.

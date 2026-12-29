@@ -222,7 +222,10 @@ def instructions(
         intro = """Repair the same C project. The independent checks used a fresh
 copy of your C sources and headers. Preserve behavior and cleanup. Fix the
 reported errors and resolve all remaining findings, including any introduced
-by the previous edit. Recheck with `nontype analyze` and `nontype test`."""
+by the previous edit. Recheck with `nontype analyze` and `nontype test`.
+Use only those commands and `nontype build` for validation. Do not run
+debuggers or sanitizers, invoke compilers directly, or create custom test
+harnesses."""
     else:
         intro = (HERE / "prompt.md").read_text().strip()
     sections = [intro]

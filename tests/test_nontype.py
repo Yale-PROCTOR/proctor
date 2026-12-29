@@ -89,7 +89,9 @@ if tool == "opencode":
     assert os.environ.get("OPENROUTER_API_KEY") == ("private-key" if model.startswith("openrouter/") else None)
     assert "--standalone" in args and args[args.index("--model")+1] == model
     prompt = Path(args[args.index("-f")+1]).read_text()
-    assert "nontype analyze" in prompt and "nontype test" in prompt
+    for action in ("analyze", "build", "test"):
+        assert f"nontype {action}" in prompt
+    assert "debuggers" in prompt and "sanitizers" in prompt
     assert "NonNull" not in prompt and "NO_TARGET" not in prompt
     state = mounts["/home/agent"] / "private"
     if "--session" in args:
