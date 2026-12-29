@@ -20,6 +20,12 @@ pid_t pid;
 int rc = posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ);
 ```
 
+Check whether the original exec API has additional behavior. On Linux,
+`execvp` can run an executable text file without a shebang through the
+shell when execution returns `ENOEXEC`. A direct `posix_spawnp` can return
+that error instead. Preserve the fallback for explicit paths and PATH
+lookups using the resolved filename and the original trailing arguments.
+
 The return value is an error number on failure. Use the PID only on
 success. Preserve launch diagnostics, exit codes and the distinction
 between launch failure and a child that exits unsuccessfully.
