@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 from collections import defaultdict
+from ctypes import c_longlong, c_void_p
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -87,6 +88,24 @@ def operator(node: Cursor) -> str:
     spelling.restype = cindex._CXString
     spelling.errcheck = cindex._CXString.from_result
     return spelling(opcode)
+
+
+def integer_constant(expr: Cursor) -> int | None:
+    # The Python bindings omit clang's evaluator. Use it for integer
+    # constants, including macro expansions without available tokens.
+    lib = cindex.conf.lib
+    lib.clang_Cursor_Evaluate.restype = c_void_p
+    result = c_void_p(lib.clang_Cursor_Evaluate(expr))
+    if not result:
+        return None
+    try:
+        if lib.clang_EvalResult_getKind(result) == 1:  # CXEval_Int
+            lib.clang_EvalResult_getAsLongLong.restype = c_longlong
+            return lib.clang_EvalResult_getAsLongLong(result)
+        return None
+    finally:
+        lib.clang_EvalResult_dispose.restype = None
+        lib.clang_EvalResult_dispose(result)
 
 
 def unwrap(node: Cursor) -> Cursor:

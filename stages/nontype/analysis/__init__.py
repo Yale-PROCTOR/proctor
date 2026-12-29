@@ -14,6 +14,7 @@ from .heterogeneous_allocation import (
     Finding as HeterogeneousAllocation,
     analyze_allocations,
 )
+from .integer_to_pointer import IntegerToPointer, analyze_integer_to_pointer
 from .interior import LOCAL, STORED, InteriorPointer, analyze_interiors
 from .mixed_ownership import MixedOwnership, analyze_mixed_ownership
 from .ownership_transfer import OwnershipTransfer, analyze_ownership_transfer
@@ -26,6 +27,7 @@ __all__ = [
     "EscapingGlobalBorrow",
     "FAMILIES",
     "Finding",
+    "IntegerToPointer",
     "InteriorPointer",
     "MixedOwnership",
     "OwnershipTransfer",
@@ -41,6 +43,7 @@ type Finding = (
     | SharedNodes
     | EscapingGlobalBorrow
     | ConflictingPointerArguments
+    | IntegerToPointer
 )
 FAMILIES = (
     HeterogeneousAllocation.family,
@@ -51,6 +54,7 @@ FAMILIES = (
     SharedNodes.family,
     EscapingGlobalBorrow.family,
     ConflictingPointerArguments.family,
+    IntegerToPointer.family,
 )
 
 
@@ -78,4 +82,6 @@ def analyze(
         findings.extend(analyze_escaping_global_borrows(source))
     if ConflictingPointerArguments.family in families:
         findings.extend(analyze_conflicting_pointer_arguments(source))
+    if IntegerToPointer.family in families:
+        findings.extend(analyze_integer_to_pointer(source))
     return findings

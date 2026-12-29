@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from ctypes import c_longlong, c_void_p
 from dataclasses import dataclass, field
 from itertools import combinations
 
-from clang import cindex
 from clang.cindex import Cursor, CursorKind as K, TypeKind as T
 
-from .project import Evidence, Project, operator, symbol, unwrap
+from .project import Evidence, Project, integer_constant, operator, symbol, unwrap
 
 
 @dataclass(frozen=True)
@@ -72,24 +70,6 @@ def _pointer(expr: Cursor) -> bool:
 def _width(expr: Cursor) -> int:
     ty = expr.type.get_canonical()
     return (ty.element_type if ty.kind in _ARRAY else ty.get_pointee()).get_size()
-
-
-def _constant(expr: Cursor) -> int | None:
-    # The Python bindings omit clang's evaluator. Use it for integer
-    # constants, including macro expansions without available tokens.
-    lib = cindex.conf.lib
-    lib.clang_Cursor_Evaluate.restype = c_void_p
-    result = c_void_p(lib.clang_Cursor_Evaluate(expr))
-    if not result:
-        return None
-    try:
-        if lib.clang_EvalResult_getKind(result) == 1:  # CXEval_Int
-            lib.clang_EvalResult_getAsLongLong.restype = c_longlong
-            return lib.clang_EvalResult_getAsLongLong(result)
-        return None
-    finally:
-        lib.clang_EvalResult_dispose.restype = None
-        lib.clang_EvalResult_dispose(result)
 
 
 @dataclass(frozen=True)
@@ -292,7 +272,7 @@ def _disjoint_on_entry(
                             return False
                         shifted_copy = True
                         continue
-                    if op in ("+=", "-=") and (n := _constant(rhs)) is not None:
+                    if op in ("+=", "-=") and (n := integer_constant(rhs)) is not None:
                         delta = n * (
                             _width(lhs) if lhs.referenced == x else -_width(lhs)
                         )
@@ -514,7 +494,9 @@ class _Body:
             elif k == K.ARRAY_SUBSCRIPT_EXPR:
                 bases = self.visit(parts[0])
                 self.visit(parts[1])
-                places = _offset(bases, _constant(parts[1]), node.type.get_size())
+                places = _offset(
+                    bases, integer_constant(parts[1]), node.type.get_size()
+                )
             elif k == K.UNARY_OPERATOR:
                 op = operator(node)
                 if op == "&":
@@ -552,7 +534,7 @@ class _Body:
                             old = frozenset(
                                 v for loc in slots for v in _load(self.env, loc)
                             )
-                            count = _constant(rhs)
+                            count = integer_constant(rhs)
                             values = _offset(
                                 old,
                                 -count if count and op == "-=" else count,
@@ -571,9 +553,9 @@ class _Body:
                     return right
                 if op in ("+", "-") and _pointer(node):
                     base, n = (
-                        (left, _constant(rhs))
+                        (left, integer_constant(rhs))
                         if _pointer(lhs)
-                        else (right, _constant(lhs))
+                        else (right, integer_constant(lhs))
                     )
                     return _offset(
                         base,
