@@ -20,6 +20,7 @@ from .mixed_ownership import MixedOwnership, analyze_mixed_ownership
 from .ownership_transfer import OwnershipTransfer, analyze_ownership_transfer
 from .project import AnalysisError, load_project
 from .shared_nodes import SharedNodes, analyze_shared_nodes
+from .variadic import Variadic, analyze_variadic
 
 __all__ = [
     "AnalysisError",
@@ -32,6 +33,7 @@ __all__ = [
     "MixedOwnership",
     "OwnershipTransfer",
     "SharedNodes",
+    "Variadic",
     "analyze",
 ]
 
@@ -44,6 +46,7 @@ type Finding = (
     | EscapingGlobalBorrow
     | ConflictingPointerArguments
     | IntegerToPointer
+    | Variadic
 )
 FAMILIES = (
     HeterogeneousAllocation.family,
@@ -55,6 +58,7 @@ FAMILIES = (
     EscapingGlobalBorrow.family,
     ConflictingPointerArguments.family,
     IntegerToPointer.family,
+    Variadic.family,
 )
 
 
@@ -84,4 +88,6 @@ def analyze(
         findings.extend(analyze_conflicting_pointer_arguments(source))
     if IntegerToPointer.family in families:
         findings.extend(analyze_integer_to_pointer(source))
+    if Variadic.family in families:
+        findings.extend(analyze_variadic(source))
     return findings
