@@ -293,6 +293,104 @@ def test_write_through_saved_entry_after_reading_base(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "scan",
+    [
+        "int i; i = 0; while (i < n) { if (keys[i] == key) return &p[i][1]; ++i; }",
+        "for (int i = 0; i < n; ++i) if (keys[i] == key) return p[i] + 1;",
+    ],
+)
+def test_pointer_table_lookup_after_writing_retained_buffer(
+    tmp_path: Path, scan: str
+) -> None:
+    [finding] = positions(
+        tmp_path,
+        f"""
+        static char *find(char **p, int *keys, int n, int key) {{
+            {scan}
+            return 0;
+        }}
+        int main(void) {{
+            char text[4] = {{0}}, other[4] = {{0}}, *parts[2];
+            int keys[2] = {{1, 2}}, count = 2;
+            parts[0] = other;
+            parts[1] = text;
+            int old = other[0];
+            text[1] = 7;
+            *find(parts, keys, count, 2) = 9;
+            return old;
+        }}
+        """,
+    )
+    assert finding.family == "local_cursor"
+    assert finding.bindings == ("parts", "text")
+    assert [e.detail for e in finding.evidence] == [
+        "parts[1] retains text",
+        "Write through text",
+        "Access through parts[1]",
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "text[0] = 1; return *find(parts, 1);",
+        "parts[0] = text; parts[1] = other; text[0] = 1; return *find(parts + 1, 1);",
+        "char *list[] = {other}; text[0] = 1; return *find(list, 1);",
+        "text[0] = 1; return find(parts, 2) != 0;",
+        "text[0] = 1; parts[1] = other; return *find(parts, 2);",
+        "int key = 0; text[0] = 1; return *at(parts, key);",
+        "int old = *find(parts, 2); text[0] = 1; return old;",
+        "return text[0] + *find(parts, 2);",
+    ],
+)
+def test_table_lookup_without_overlap(tmp_path: Path, body: str) -> None:
+    assert not positions(
+        tmp_path,
+        f"""
+        static char *find(char **p, int n) {{
+            for (int i = 0; i < n; ++i) if (p[i]) return p[i];
+            return 0;
+        }}
+        static char *at(char **p, int i) {{ return p[i]; }}
+        int main(void) {{
+            char text[2] = {{0}}, other[2] = {{0}}, *parts[2];
+            parts[0] = other;
+            parts[1] = text;
+            {body}
+        }}
+        """,
+    )
+
+
+@pytest.mark.parametrize(
+    "scan",
+    [
+        "for (int i = 2; i < n; ++i) if (p[i]) return p[i];",
+        "for (int i = 0; i < n; i += 2) if (p[i]) return p[i];",
+        "int i = 0; while (i < n) { if (p[i]) return p[i]; ++i; ++i; }",
+        "for (int i = 0; i < n; ++i) if (p[i]) return p[key];",
+    ],
+)
+def test_lookup_skipping_or_not_indexing_by_counter(tmp_path: Path, scan: str) -> None:
+    assert not positions(
+        tmp_path,
+        f"""
+        static char *find(char **p, int n, int key) {{
+            {scan}
+            return 0;
+        }}
+        int main(void) {{
+            char text[2] = {{0}}, other[2] = {{0}}, *parts[3];
+            parts[0] = parts[2] = other;
+            parts[1] = text;
+            text[0] = 1;
+            return *find(parts, 3, 0);
+        }}
+        """,
+    )
+
+
+@pytest.mark.parametrize(
     "body",
     [
         "return data[0] + *parts[0];",

@@ -83,6 +83,8 @@ class _Summary:
     returns: set[tuple[int, Path, bool]] = field(default_factory=set)
     # A helper may access or return pointers from several distinct entries.
     entries: set[tuple[int, int, str]] = field(default_factory=set)
+    # Table and count parameters of a lookup returning a scanned entry.
+    scans: set[tuple[int, int]] = field(default_factory=set)
     allocates: bool = False
 
 
@@ -204,6 +206,7 @@ class _Body:
         self.saved: dict[Path, list[tuple[Path, _Ref, Cursor]]] = defaultdict(list)
         self.active: dict[Path, _Use] = {}
         self.entries: dict[tuple[Cursor, int], _Use] = {}
+        self.loop: Cursor | None = None
         self.groups: dict[Path, list[_Use]] = defaultdict(list)
         self.positions: dict[Path, dict[_Ref, _Use]] = {}
         self.slot_writes: dict[Path, int] = {}
@@ -339,6 +342,64 @@ class _Body:
         elif row := self.entries.get((table, index)):
             row.end = self.time
             (row.writes if effect == "write" else row.reads)[self.time] = e
+
+    def scan_counter(self, var: Cursor, step: Cursor) -> bool:
+        # Accept one initialization (including a separate assignment) and
+        # the loop's increment. Other updates can skip retained entries.
+        starts = [c for c in var.get_children() if c.kind.is_expression()]
+        for node in self.fn.walk_preorder():
+            if node.kind == K.UNARY_OPERATOR:
+                if node == step or operator(node) not in ("++", "--", "&"):
+                    continue
+            elif node.kind == K.BINARY_OPERATOR:
+                if operator(node) != "=":
+                    continue
+            elif node.kind != K.COMPOUND_ASSIGNMENT_OPERATOR:
+                continue
+            target, *rest = node.get_children()
+            target = unwrap(target)
+            if target.kind == K.DECL_REF_EXPR and target.referenced == var:
+                if node.kind != K.BINARY_OPERATOR:
+                    return False
+                starts.extend(rest)
+        return len(starts) == 1 and integer_constant(starts[0]) == 0
+
+    def scan_return(self, ref: _Ref, subscript: Cursor) -> None:
+        # Recognize only the induction variable of a zero-based, unit-step
+        # scan. An arbitrary subscript need not reach any retained entry.
+        table = self.entry_table(ref)
+        index = unwrap(subscript)
+        if not self.loop or table not in self.params or index.kind != K.DECL_REF_EXPR:
+            return
+        var = index.referenced
+        if var.kind != K.VAR_DECL or _persistent(var):
+            return
+        parts = list(self.loop.get_children())
+        if self.loop.kind == K.WHILE_STMT:
+            condition, body = parts
+            if body.kind != K.COMPOUND_STMT:
+                return
+            step = list(body.get_children())[-1]
+        elif self.loop.kind == K.FOR_STMT and len(parts) == 4:
+            _, condition, step, _ = parts
+        else:
+            return
+        if (
+            condition.kind != K.BINARY_OPERATOR
+            or operator(condition) != "<"
+            or step.kind != K.UNARY_OPERATOR
+            or operator(step) != "++"
+        ):
+            return
+        left, limit = map(unwrap, condition.get_children())
+        counter = unwrap(next(step.get_children()))
+        if (
+            left.kind == counter.kind == limit.kind == K.DECL_REF_EXPR
+            and left.referenced == counter.referenced == var
+            and limit.referenced in self.params
+            and self.scan_counter(var, step)
+        ):
+            self.summary.scans.add((self.params[table], self.params[limit.referenced]))
 
     def stores(self) -> None:
         for root, items in self.saved.items():
@@ -493,6 +554,22 @@ class _Body:
             return None
         name = fn.spelling
         summary = self.analysis.summaries.get(symbol(fn), _Summary())
+        if through in ("read", "write") and summary.scans:
+            actuals = list(e.get_arguments())
+            for i, bound in summary.scans:
+                if max(i, bound) >= len(args) or not (arg := args[i]):
+                    continue
+                table = self.entry_table(arg)
+                if table is None:
+                    continue
+                limit = integer_constant(actuals[bound])
+                for slot, index in self.entries:
+                    if slot != table or index < 0:
+                        continue
+                    if limit is None or index < limit:
+                        # Any one of these entries may be selected. Require an
+                        # observed write to the backing buffer for a conflict.
+                        self.use_entry(arg, index, "read", e)
         for i, index, effect in summary.entries:
             if effect == "return":
                 effect = through
@@ -603,14 +680,11 @@ class _Body:
             ref = self.visit(children[0], through=effect)
             self.visit(children[1])
             element = e.type.get_canonical()
-            if (
-                self.analysis.local
-                and through
-                and ref
-                and element.kind == T.POINTER
-                and (index := integer_constant(children[1])) is not None
-            ):
-                self.use_entry(ref, index, through, e)
+            if self.analysis.local and through and ref and element.kind == T.POINTER:
+                if (index := integer_constant(children[1])) is not None:
+                    self.use_entry(ref, index, through, e)
+                elif through == "return":
+                    self.scan_return(ref, children[1])
             if address and ref and element.kind != T.POINTER:
                 return _Ref(ref.path, True)
             self.access(ref, e, write)
@@ -708,9 +782,11 @@ class _Body:
         start = self.time
         if kind in _LOOP and self.analysis.local:
             incoming = self.active.copy()
+            outer, self.loop = self.loop, e
         for c in children:
             self.visit(c)
         if kind in _LOOP and self.analysis.local:
+            self.loop = outer
             self.carry_cursors(start, incoming)
             for row in self.active.values():
                 if row.start < start < row.end:
