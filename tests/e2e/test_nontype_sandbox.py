@@ -35,11 +35,16 @@ def test_nontype_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         #include <stdint.h>
         #include <stdlib.h>
         #include <stdio.h>
+        #include <unistd.h>
         typedef struct Node { struct Node *next; } Node;
         static int *counter(void) { static int n; ++n; return &n; }
         static void increment(const int *in, int *out) { *out = *in + 1; }
-        int main(void) {
-            int value = *counter();
+        static int first(int n, ...) { return n; }
+        static void notify(int code) { (void)code; }
+        int main(int argc, char **argv) {
+            if (argc > 1) return fork() < 0;
+            void (*hook)(void) = (void (*)(void))notify;
+            int value = first(*counter(), 2);
             increment(&value, &value);
             if ((void *)(uintptr_t)value == NULL) return 1;
             Node *a = calloc(1, sizeof(Node)), *b = calloc(1, sizeof(Node));
@@ -65,6 +70,9 @@ def test_nontype_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
         "escaping_global_borrows",
         "conflicting_pointer_arguments",
         "integer_to_pointer",
+        "variadic",
+        "incompatible_function_pointers",
+        "fork",
     )
     sandbox = Sandbox(tmp_path, original, checks, "driver")
     probe = f"""

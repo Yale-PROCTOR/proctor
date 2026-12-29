@@ -1,4 +1,4 @@
-"""Inspect the storage layouts and ownership of a C executable project."""
+"""Run the selected nontype analyses on a C executable project."""
 
 import argparse
 import json

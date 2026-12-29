@@ -1,13 +1,13 @@
-Restructure this C project to resolve the pointer relationships reported
-below. Aim for **zero findings across all enabled analyses**, a successful
+Restructure this C project to resolve the findings below.
+Aim for **zero findings across all enabled analyses**, a successful
 build and a passing original suite. Work in one session across all affected
 translation units, headers, helpers and executable targets.
 
 Each finding groups evidence for a possible problem. Locations identify
-where to start tracing it. Follow the values through callers, updates and
-cleanup, including error paths. Several findings may need one coordinated
-change. Preserve the program's observable behavior, algorithms and edge
-cases. Keep changes local to what the repair needs.
+where to start tracing it. Follow the data and control flow through callers,
+updates and cleanup, including error paths. Several findings may need
+one coordinated change. Preserve the program's observable behavior,
+algorithms and edge cases. Keep changes local to what the repair needs.
 
 Resolve the underlying problem. Never silence a detector by hiding casts,
 moving unchanged operations through opaque helpers, deleting cleanup or

@@ -33,6 +33,9 @@ FAMILIES = [
     "escaping_global_borrows",
     "conflicting_pointer_arguments",
     "integer_to_pointer",
+    "variadic",
+    "incompatible_function_pointers",
+    "fork",
 ]
 
 # Replace host tools and the namespace boundary. The separate sandbox test
@@ -164,7 +167,8 @@ if case=="clean":
 if case=="cross":
     selected = {
         -1: ["stored_interior", "escaping_global_borrows"],
-        0: ["shared_nodes", "conflicting_pointer_arguments", "integer_to_pointer"],
+        0: ["shared_nodes", "conflicting_pointer_arguments", "integer_to_pointer",
+            "variadic", "incompatible_function_pointers", "fork"],
     }.get(n, [])
 if case=="partial" and n>=0:
     selected = [["stored_interior"],["local_cursor"],[]][n]
@@ -335,9 +339,13 @@ def test_new_family_appears_in_repair_prompt(tmp_path: Path) -> None:
         "shared_nodes",
         "conflicting_pointer_arguments",
         "integer_to_pointer",
+        "variadic",
+        "incompatible_function_pointers",
+        "fork",
     ]
     assert out.prompts[0].id == "nontype.interior_pointers.escaping_global_borrows"
-    assert a["findings_count"] == 3 and b["findings_count"] == 0
+    assert a["findings_count"] == len(b["prompt_families"])
+    assert b["findings_count"] == 0
     first = (tmp_path / "logs/attempt-0/prompt.md").read_text()
     repair = (tmp_path / "logs/attempt-1/prompt.md").read_text()
     for name in FAMILIES:
@@ -441,7 +449,6 @@ def test_validation_or_agent_failure_is_fatal(tmp_path: Path, case: str) -> None
         {"families": []},
         {"families": "shared_nodes"},
         {"families": ["unknown"]},
-        {"families": ["variadic"]},
         {"families": ["conflicting_accesses"]},
         {"families": [["shared_nodes"]]},
         {"families": ["shared_nodes", "shared_nodes"]},

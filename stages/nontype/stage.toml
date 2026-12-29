@@ -1,6 +1,6 @@
 id = "nontype"
-version = "0.9.1"
-description = "Analyze and restructure C pointer relationships before C2Rust, using one session and the supplied C tests."
+version = "0.10.0"
+description = "Analyze and restructure C code before C2Rust, using one session and the supplied C tests."
 exec = ["uv", "run", "--project", "../..", "python3", "main.py"]
 
 [requires]
@@ -19,6 +19,9 @@ families = { type = "array", default = [
   "escaping_global_borrows",
   "conflicting_pointer_arguments",
   "integer_to_pointer",
+  "variadic",
+  "incompatible_function_pointers",
+  "fork",
 ], doc = "Enabled C analyses in prompt order. interior_pointers covers stored interior pointers and local cursors." }
 model = { type = "string", default = "openrouter/openai/gpt-6.2-sol", doc = "OpenCode provider/model identifier" }
 max_repair_attempts = { type = "integer", default = 2, doc = "Additional attempts for a failed C build, failed tests or remaining findings. Zero disables repair." }

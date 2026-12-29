@@ -42,7 +42,7 @@ class OpenCode:
         self, prompt: str, families: list[str], logs: Path, sandbox: Sandbox
     ) -> None:
         purpose = "repair" if self.prompts else ".".join(families)
-        self.prompts.append(PromptUse(f"nontype.{purpose}", 6))
+        self.prompts.append(PromptUse(f"nontype.{purpose}", 7))
         (logs / "prompt.md").write_text(prompt, encoding="utf-8")
         attachment = self.project / ".nontype-prompt.md"
         attachment.unlink(missing_ok=True)
@@ -62,7 +62,7 @@ class OpenCode:
         if self.session:
             command.extend(["--session", self.session])
         else:
-            command.extend(["--title", "Recover C pointer relationships"])
+            command.extend(["--title", "Resolve C analysis findings"])
         command.append("Follow the attached instructions in this project.")
         trajectory = logs / "trajectory.jsonl"
         with trajectory.open("wb") as out, (logs / "agent.stderr").open("wb") as err:

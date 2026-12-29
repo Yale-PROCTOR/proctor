@@ -31,6 +31,9 @@ families = [
   "escaping_global_borrows",
   "conflicting_pointer_arguments",
   "integer_to_pointer",
+  "variadic",
+  "incompatible_function_pointers",
+  "fork",
 ]
 model = "openrouter/openai/gpt-6.2-sol"
 max_repair_attempts = 2

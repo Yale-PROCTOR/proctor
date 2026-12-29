@@ -1,4 +1,4 @@
-"""Restructure C pointer relationships and publish the best validated candidate."""
+"""Restructure C code and publish the best validated candidate."""
 
 from __future__ import annotations
 
