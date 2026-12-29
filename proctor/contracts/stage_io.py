@@ -136,10 +136,12 @@ class OutputDestinations:
     rust_project: Path | None = None
     rule_set: Path | None = None
     artifacts_dir: Path | None = None
+    c_project: Path | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> OutputDestinations:
         return cls(
+            c_project=_opt_path(data, "c_project"),
             rust_project=_opt_path(data, "rust_project"),
             rule_set=_opt_path(data, "rule_set"),
             artifacts_dir=_opt_path(data, "artifacts_dir"),
@@ -147,6 +149,7 @@ class OutputDestinations:
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "c_project": _path_str(self.c_project),
             "rust_project": _path_str(self.rust_project),
             "rule_set": _path_str(self.rule_set),
             "artifacts_dir": _path_str(self.artifacts_dir),

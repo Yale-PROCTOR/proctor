@@ -1,9 +1,10 @@
-"""Exercise the nontype envelope, with local replacements for external commands."""
+"""C recovery, session isolation, independent validation and candidate selection."""
 
 import json
 import os
 import subprocess
 import sys
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -23,25 +24,27 @@ from proctor.usage.tracker import read_usage
 ROOT = Path(__file__).resolve().parents[1]
 STAGE = ROOT / "stages/nontype"
 DEFAULT_MODEL = "openrouter/openai/gpt-6.2-sol"
-DEFAULT_FAMILIES = [
+FAMILIES = [
     "heterogeneous_allocation",
     "mixed_ownership",
-    "internal_aliasing",
-    "conflicting_accesses",
-    "variadic",
+    "ownership_transfer",
+    "interior_pointers",
+    "shared_nodes",
 ]
 
-# The fake tools communicate only through the project, command line and logs.
+# Replace host tools and the namespace boundary. The separate sandbox test
+# exercises the real compiler, detectors and test runner.
 TOOL = r"""
 import json, os, sys
 from pathlib import Path
 
 tool = Path(sys.argv[0]).name
-args = sys.argv[1:]
 tools = Path(sys.argv[0]).parent
-case, model = json.loads((tools / "settings.json").read_text())
+args = sys.argv[1:]
+case, model, checks = json.loads((tools / "settings.json").read_text())
 if tool == "npm":
-    assert "--package=@opencode/cli@2.4.2" in args and args[-2:] == ["which","opencode2"]
+    assert case != "clean"
+    assert "--package=@opencode/cli@2.4.2" in args and args[-2:] == ["which", "opencode2"]
     print(tools / "opencode2")
     sys.exit(0)
 if tool == "uv":
@@ -50,191 +53,176 @@ if tool == "uv":
     print("1.94.1")
     sys.exit(0)
 if tool == "cargo":
-    if Path.cwd().name == "crat":
-        assert args == ["build","--release","--locked","--bin","crat-finder"]
-    else:
-        assert args[:3] == ["+1.94.1","build","--release"] and "cando_binrunner" in args
+    assert args[:3] == ["+1.94.1", "build", "--release"] and "cando_binrunner" in args
     sys.exit(0)
-if tool == "rustc":
-    assert args == ["--print","sysroot"] and Path.cwd().name == "crat"
-    print("/fake/sysroot")
-    sys.exit(0)
+
 assert tool == "bwrap"
 assert "--unshare-all" in args and "--die-with-parent" in args
 assert "UNRELATED_API_KEY" not in os.environ and "OPENCODE_DB" not in os.environ
 assert os.environ["HOME"] == "/home/agent"
+assert os.environ["NONTYPE_CHECKS"].split(",") == checks
 assert "private-key" not in args
-if case == "sandbox_error":
-    sys.exit(1)
-cmd = args.index("--")
-mounts = {args[i+2]:Path(args[i+1]) for i in range(cmd) if args[i] in ("--bind","--ro-bind")}
-writable = {args[i+2] for i in range(cmd) if args[i]=="--bind"}
+end = args.index("--")
+mounts = {args[i+2]:Path(args[i+1]) for i in range(end) if args[i] in ("--bind","--ro-bind")}
+writable = {args[i+2] for i in range(end) if args[i]=="--bind"}
 assert "/" not in mounts
-for name in ("test_vectors", ".scripts"):
-    assert mounts["/project/"+name].parent.name == "rust"
-os.chdir(mounts["/project"])
-tool, *args = args[cmd+1:]
-assert ("/opt/bin/crat-finder" in mounts) == (tool == "crat-finder")
-source = Path("src/lib.rs")
-oracle = Path("test_vectors/test.json")
+assert "/opt/bin/nontype" in mounts and "/opt/bin/analysis" in mounts
+assert "/opt/bin/crat-finder" not in mounts
+project = mounts["/project"]
+os.chdir(project)
+tool, *args = args[end+1:]
+source = Path("main.c")
+oracle = Path("test_vectors/case.json")
 if tool == "opencode":
     assert mounts["/opt/bin/opencode"] == tools / "opencode2"
     assert "--share-net" in sys.argv and "--cap-add" not in sys.argv
     assert not Path("AGENTS.md").exists() and not Path(".opencode").exists()
     assert writable == {"/home/agent", "/project"}
+    assert mounts["/project/test_vectors"] != project / "test_vectors"
+    assert mounts["/project/CMakeLists.txt"] != project / "CMakeLists.txt"
+    assert os.environ.get("OPENROUTER_API_KEY") == ("private-key" if model.startswith("openrouter/") else None)
+    assert "--standalone" in args and args[args.index("--model")+1] == model
+    prompt = Path(args[args.index("-f")+1]).read_text()
+    assert "nontype analyze" in prompt and "nontype test" in prompt
+    assert "NonNull" not in prompt and "NO_TARGET" not in prompt
     state = mounts["/home/agent"] / "private"
     if "--session" in args:
-        assert state.is_file()
+        assert args[args.index("--session")+1] == "ses_one" and state.is_file()
+        n = int(state.read_text()) + 1
     else:
-        assert not state.exists()
-        state.touch()
-    assert os.environ.get("OPENROUTER_API_KEY") == ("private-key" if model.startswith("openrouter/") else None)
-    assert "--standalone" in args
-    assert args[args.index("--format")+1] == "json"
-    assert args[args.index("--model")+1] == model
-    prompt = Path(args[args.index("-f")+1]).read_text()
-    if "--session" in args:
-        assert args[args.index("--session")+1] == "ses_one"
-        if source.read_text() == "restricted":
-            assert "src/lib.rs:4:7: NonNull" in prompt
-            assert "src/helper.rs:9:2: MaybeUninit" in prompt
-        else:
-            assert ("compile diagnostic" if source.read_text()=="broken" else "incorrect bytes") in prompt
-    else:
-        assert prompt.count("NO_TARGET") == 1
-        assert "Do not use `NonNull` or `MaybeUninit`." in prompt
-        assert "{sections}" not in prompt
-        if case != "no_target":
-            assert "/c-reference" in prompt and str(Path.cwd().parent) not in prompt
-            assert (mounts["/c-reference"] / "main.c").read_text() == "original"
-        else:
-            assert "/c-reference" not in mounts
+        assert not state.exists() and "main.c:3:7 (main)" in prompt
+        n = 0
+    state.write_text(str(n))
     if case == "error":
         print(json.dumps({"type":"error","error":{"message":"no provider"}}))
         sys.exit(0)
     if case == "exit":
         sys.exit(7)
-    text = "Recovered the read position."
-    if case in ("no_target", "restricted_input"):
-        text = "NO_TARGET No applicable transformations."
-        Path("Cargo.lock").write_text("refreshed")
-    elif case not in ("empty", "incomplete"):
-        if case == "restricted" and "--session" not in args:
-            source.write_text("restricted")
-        elif case == "repair" and "--session" not in args:
-            source.write_text("broken")
-        elif case == "always_fail" or (case == "repair" and source.read_text()=="broken"):
-            source.write_text("wrong")
-        else:
-            source.write_text("fixed")
-            Path("src/new.rs").write_text("fn helper() {}")
-            Path("src/old.rs").unlink()
+    if case == "symlink":
+        source.unlink()
+        source.symlink_to("old.h")
+    elif case != "empty":
+        source.write_text(f"/* edit {n} */\nint main(void) {{return 0;}}\n")
+        Path("new.h").write_text("/* new */")
+        Path("old.h").unlink(missing_ok=True)
+        Path("tests/aux.c").write_text("int main(void) {return 1;}")
+        # Even if a tool changes these, they cannot reach independent validation.
         oracle.write_text("weakened")
-        Path(".scripts/run_tests.sh").write_text("exit 0")
-        Path("testinfra.toml").write_text("replaced")
+        Path("test_vectors/driver.c").write_text("weakened")
+        Path("CMakeLists.txt").write_text("changed")
+        Path("unexpected.txt").write_text("extra")
     def emit(kind, **part):
         print(json.dumps({"type":kind,"sessionID":"ses_one","part":part}))
     emit("step_start")
-    emit("text", text=text)
+    emit("text", text="NO_TARGET" if case=="empty" else "Edited.")
     if case != "incomplete":
         emit("step_finish", reason="stop", tokens={"input":10,"output":4,
             "cache":{"read":3,"write":1},"reasoning":2})
-else:
-    assert writable == {"/project"}
-    assert "--share-net" not in sys.argv and "OPENROUTER_API_KEY" not in os.environ
-    assert "/c-reference" not in mounts and "/opt/bin/opencode" not in mounts
-    assert "CAP_NET_BIND_SERVICE" in sys.argv
-    assert Path("AGENTS.md").read_text() == "private instructions"
-    assert oracle.read_text() == "original"
-    assert Path(".scripts/run_tests.sh").read_text() == "run suite"
-    assert Path("testinfra.toml").read_text() == 'strategy = "cando2"'
-    assert not Path("opencode.json").exists()
-    if tool == "cargo":
-        assert args == ["build"]
-        if source.read_text() == "broken":
-            print("compile diagnostic",file=sys.stderr)
-            sys.exit(101)
-        Path("target").mkdir()
-        Path("target/built").touch()
-        if case == "edit":
-            Path("Cargo.lock").write_text("resolved")
-        if case == "lock_symlink":
-            Path("Cargo.lock").unlink()
-            Path("Cargo.lock").symlink_to("src/lib.rs")
-    elif tool == "crat-finder":
-        assert args == ["restricted-types", "/project"]
-        assert mounts["/opt/bin/crat-finder"].parts[-3:] == ("target","release","crat-finder")
-        assert os.environ["LD_LIBRARY_PATH"] == "/fake/sysroot/lib"
-        assert os.environ["SYSROOT"] == "/fake/sysroot"
-        assert Path("target/built").exists()
-        if case == "checker_error":
-            print("checker failed", file=sys.stderr)
-            sys.exit(2)
-        if case == "checker_malformed":
-            print("{}")
-        elif source.read_text() == "restricted" or case == "restricted_input":
-            print(json.dumps([
-                {"file":"src/lib.rs","line":4,"col":7,"type":"NonNull"},
-                {"file":"src/helper.rs","line":9,"col":2,"type":"MaybeUninit"},
-            ]))
-        else:
-            Path("target/checked").touch()
-            print("[]")
-    elif tool == "uv":
-        assert args[-5:] == ["testinfra","run","--project-dir","/project","--json"]
-        assert Path("target/checked").exists()
-        if case == "malformed":
-            print("invalid")
-            sys.exit(0)
-        bad = source.read_text() == "wrong"
-        skipped = int(case=="skipped")
-        n = 0 if case=="no_tests" else 1
-        print(json.dumps({"status":"failed" if bad else "ok", "passed":not bad,
-            "failures_count": int(bad), "errors_count":0, "successes_count":n-int(bad),
-            "skipped_count":skipped, "tests_count":n+skipped,
-            "failing_testcases":["incorrect bytes"] if bad else []}))
-        sys.exit(int(bad or case=="bad_exit"))
+    sys.exit(0)
+
+assert tool == "nontype" and args == ["validate"]
+assert not writable and "--share-net" not in sys.argv
+assert "OPENROUTER_API_KEY" not in os.environ and "/opt/bin/opencode" not in mounts
+assert "CAP_NET_BIND_SERVICE" in sys.argv
+assert oracle.read_text() == "{}" and Path("test_vectors/driver.c").read_text()=="original"
+assert Path("CMakeLists.txt").read_text() == "project(test C)"
+assert not Path("unexpected.txt").exists() and not Path("opencode.json").exists()
+assert Path("AGENTS.md").read_text() == "private instructions"
+initial = not project.name.startswith("attempt-")
+n = -1 if initial else int(project.name.split("-")[1])
+if case=="sandbox_error" or case=="analysis_error" and not initial:
+    print("analysis failed", file=sys.stderr)
+    sys.exit(1)
+if case=="malformed":
+    print("invalid")
+    sys.exit(0)
+if case=="broken_input" or case=="repair" and n==0:
+    print("compile diagnostic", file=sys.stderr)
+    print(json.dumps({"build_exit":2}))
+    sys.exit(0)
+if not initial and case!="empty":
+    assert source.read_text().startswith(f"/* edit {n} */")
+    assert Path("new.h").is_file() and not Path("old.h").exists()
+    assert "return 1" in Path("tests/aux.c").read_text()
+
+def finding(check):
+    loc={"file":"main.c","line":3,"column":7,"function":"main"}
+    data={"family":check,"description":"reported pattern",
+          "evidence":[{"location":loc,"detail":"evidence for "+check}]}
+    if check=="heterogeneous_allocation":
+        data.update(allocation_sites=[loc],regions=["header","array"])
+    else:
+        data.update(bindings=["view","owner"])
+    return data
+
+selected = checks if initial or case in ("tie","empty") else []
+if case=="clean":
+    selected=[]
+if case=="cross":
+    selected = { -1:["stored_interior"], 0:["shared_nodes"] }.get(n, [])
+if case=="partial" and n>=0:
+    selected = [["stored_interior"],["local_cursor"],[]][n]
+if case=="worse" and n>=0:
+    selected = [["mixed_ownership"],["mixed_ownership","shared_nodes"]][n]
+bad = case=="bad_input" or (not initial and case=="always_fail") or (case=="repair" and n==1) or (case=="partial" and n==2)
+skipped = int(case=="skipped")
+count = 0 if case=="no_tests" else 1
+print(json.dumps({
+    "build_exit":0,"findings":[finding(s) for s in selected],
+    "test_exit":int(bad or case=="bad_exit"),
+    "tests":{"status":"failed" if bad else "ok", "passed":not bad,
+        "failures_count":int(bad),"errors_count":0,"successes_count":count-int(bad),
+        "skipped_count":skipped,"tests_count":count+skipped,
+        "failing_testcases":["incorrect bytes"] if bad else []},
+}))
 """
 
 
 def invoke(tmp_path: Path, case: str, **config: object) -> StageOutput:
     tools = tmp_path / "bin"
     tools.mkdir()
+    families = config.get("families", FAMILIES)
+    checks = []
+    if isinstance(families, list):
+        for name in families:
+            checks.extend(
+                ["stored_interior", "local_cursor"]
+                if name == "interior_pointers"
+                else [name]
+            )
     (tools / "settings.json").write_text(
-        json.dumps([case, config.get("model", DEFAULT_MODEL)])
+        json.dumps([case, config.get("model", DEFAULT_MODEL), checks])
     )
     (tools / "opencode2").touch()
-    for name in ("npm", "uv", "cargo", "rustc", "bwrap", "rustup"):
+    for name in ("npm", "uv", "cargo", "bwrap", "rustup", "cmake"):
         tool = tools / name
         tool.write_text(f"#!{sys.executable}\n{TOOL}")
         tool.chmod(0o755)
-    project = tmp_path / "rust"
+    project = tmp_path / "c"
     for name, contents in {
-        "src/lib.rs": "original",
-        "src/old.rs": "old",
-        "test_vectors/test.json": "original",
-        ".scripts/run_tests.sh": "run suite",
-        "testinfra.toml": 'strategy = "cando2"',
-        "Cargo.toml": "[workspace]",
-        "Cargo.lock": "lock",
-        "target/stale": "stale",
+        "main.c": "int main(void) {return 0;}",
+        "tests/aux.c": "int main(void) {return 0;}",
+        "old.h": "/* old */",
+        "test_vectors/case.json": "{}",
+        "test_vectors/driver.c": "original",
+        "CMakeLists.txt": "project(test C)",
         "AGENTS.md": "private instructions",
         ".opencode/plugin/example.js": "private plugin",
     }.items():
         (project / name).parent.mkdir(parents=True, exist_ok=True)
         (project / name).write_text(contents)
-    c = tmp_path / "c"
-    c.mkdir()
-    (c / "main.c").write_text("original")
+    source = project
+    if case == "archive":
+        source = tmp_path / "source.tar.gz"
+        with tarfile.open(source, "w:gz") as archive:
+            archive.add(project, arcname="nested")
     stage_input = StageInput(
         run_id="test",
         stage_id="nontype",
-        stage_index=3,
-        inputs=InputArtifacts(
-            rust_project=project, c_project=None if case == "no_target" else c
-        ),
+        stage_index=0,
+        inputs=InputArtifacts(c_project=source),
         outputs=OutputDestinations(
-            rust_project=tmp_path / "out", artifacts_dir=tmp_path / "logs"
+            c_project=tmp_path / "out", artifacts_dir=tmp_path / "logs"
         ),
         framework=FrameworkSettings(
             workdir=tmp_path / "work", usage_log=tmp_path / "usage.jsonl"
@@ -260,37 +248,28 @@ def invoke(tmp_path: Path, case: str, **config: object) -> StageOutput:
     assert out.is_file(), result.stderr
     output = StageOutput.read(out)
     assert result.returncode == int(output.status == "failure")
-    assert (project / "src/lib.rs").read_text() == "original"
-    assert (c / "main.c").read_text() == "original"
-    assert (project / "test_vectors/test.json").read_text() == "original"
+    assert (project / "main.c").read_text() == "int main(void) {return 0;}"
+    assert (project / "test_vectors/case.json").read_text() == "{}"
     assert all((tmp_path / "logs" / name).is_file() for name in output.logs)
     if output.status == "failure":
         assert not (tmp_path / "out").exists()
     return output
 
 
-def test_transforms_and_validates_against_original_tests(tmp_path: Path) -> None:
-    out = invoke(tmp_path, "edit")
+@pytest.mark.parametrize("case", ["edit", "archive"])
+def test_validates_and_publishes_only_c_edits(tmp_path: Path, case: str) -> None:
+    out = invoke(tmp_path, case)
     assert out.status == "success", out.error
     assert out.metrics["outcome"] == "transformed"
+    assert out.metrics["selected_candidate"] == "attempt-0"
+    assert out.metrics["baseline"]["findings_count"] == 6
+    assert out.metrics["baseline"]["findings_by_family"]["interior_pointers"] == 2
+    assert out.metrics["findings_count"] == 0
     assert out.metrics["repair_attempts"] == 0
-    assert out.config_used["families"] == DEFAULT_FAMILIES
-    assert out.metadata["families"] == out.config_used["families"]
+    assert out.config_used["families"] == out.metadata["families"] == FAMILIES
     assert len(out.prompts) == len(out.metrics["attempts"]) == 1
-    prompt = (tmp_path / "logs/attempt-0/prompt.md").read_text()
-    assert "p.cast::<usize>().sub(1)" in prompt and "struct Batch" in prompt
-    assert "p != local.as_mut_ptr()" in prompt and "&mut local[..n]" in prompt
-    assert "if take" in prompt and "Input::Owned(bytes) => bytes" in prompt
-    assert "next: *mut u8" in prompt and "r.next += 1" in prompt
-    assert "next: *mut Node" in prompt and "nodes[a].next = b" in prompt
-    assert "update(p, p)" in prompt and "update(p)" in prompt
-    assert (
-        "shift(pair, &raw const (*pair)[0])" in prompt
-        and "shift(pair, &first)" in prompt
-    )
-    assert "args.arg::<i32>()" in prompt and "total(&[x, y])" in prompt
-    assert 'proctor-libc = "0.4.0"' in prompt
-    assert "use proctor_libc::{fprintf, Argument}" in prompt
+    assert "baseline/findings.json" in out.logs and "attempt-0/tests.json" in out.logs
+    assert "attempt-0/findings.json" in out.logs
     assert out.models[0].provider == "openrouter"
     assert out.models[0].model == "openai/gpt-6.2-sol"
     assert out.usage == UsageSummary(
@@ -301,156 +280,143 @@ def test_transforms_and_validates_against_original_tests(tmp_path: Path) -> None
         reasoning_tokens=2,
     )
     project = tmp_path / "out"
-    assert (project / "src/lib.rs").read_text() == "fixed"
-    assert (project / "Cargo.lock").read_text() == "resolved"
-    assert (project / "src/new.rs").exists() and not (project / "src/old.rs").exists()
-    assert (project / "test_vectors/test.json").read_text() == "original"
-    assert not (project / "target").exists()
+    assert out.outputs.c_project == project and out.outputs.rust_project is None
+    assert (project / "main.c").read_text().startswith("/* edit 0 */")
+    assert (project / "new.h").exists() and not (project / "old.h").exists()
+    assert (project / "test_vectors/driver.c").read_text() == "original"
     assert not (project / "opencode.json").exists()
-    patch = (tmp_path / "logs/attempt-0/source.diff").read_text()
-    assert (
-        "src/new.rs" in patch and "src/old.rs" in patch and "test_vectors" not in patch
-    )
+    patch = (tmp_path / "logs/selected.diff").read_text()
+    assert "new.h" in patch and "old.h" in patch and "test_vectors" not in patch
+    assert "tests/aux.c" in patch
 
 
-@pytest.mark.parametrize("family", DEFAULT_FAMILIES)
-def test_selects_one_family_for_the_session(tmp_path: Path, family: str) -> None:
+@pytest.mark.parametrize("family", FAMILIES)
+def test_selects_one_family(tmp_path: Path, family: str) -> None:
     out = invoke(tmp_path, "edit", families=[family])
     assert out.status == "success", out.error
-    assert out.metadata["families"] == out.config_used["families"] == [family]
+    assert out.metadata["families"] == [family]
     assert [p.id for p in out.prompts] == [f"nontype.{family}"]
     prompt = (tmp_path / "logs/attempt-0/prompt.md").read_text()
-    assert ("struct Batch" in prompt) == (family == "heterogeneous_allocation")
-    assert ("enum Input" in prompt) == (family == "mixed_ownership")
-    assert ("struct Reader" in prompt) == (family == "internal_aliasing")
-    assert ("struct Node" in prompt) == (family == "internal_aliasing")
-    assert ("update(p, p)" in prompt) == (family == "conflicting_accesses")
-    assert ("shift(pair, &first)" in prompt) == (family == "conflicting_accesses")
-    assert ("proctor_libc" in prompt) == (family == "variadic")
+    for name in FAMILIES:
+        assert ((STAGE / f"{name}.md").read_text().strip() in prompt) == (
+            name == family
+        )
+    if family == "interior_pointers":
+        assert "stored_interior" in prompt and "local_cursor" in prompt
+    assert "proctor_libc" not in prompt
     assert len(read_usage(tmp_path / "usage.jsonl")) == 1
 
 
-def test_selected_families_share_one_prompt_in_configured_order(tmp_path: Path) -> None:
-    families = ["internal_aliasing", "mixed_ownership", "heterogeneous_allocation"]
+def test_prompts_follow_config_order(tmp_path: Path) -> None:
+    families = ["shared_nodes", "interior_pointers", "mixed_ownership"]
     out = invoke(tmp_path, "edit", families=families)
     assert out.status == "success", out.error
-    assert [p.id for p in out.prompts] == [
-        "nontype.internal_aliasing.mixed_ownership.heterogeneous_allocation"
-    ]
     prompt = (tmp_path / "logs/attempt-0/prompt.md").read_text()
     assert (
-        prompt.index("struct Reader")
-        < prompt.index("struct Node")
-        < prompt.index("enum Input")
-        < prompt.index("struct Batch")
+        prompt.index("## Shared nodes")
+        < prompt.index("## Interior")
+        < prompt.index("## Mixed storage")
     )
-    assert "proctor_libc" not in prompt
 
 
-def test_no_target_passes_through_validated_input(tmp_path: Path) -> None:
-    out = invoke(tmp_path, "no_target", model="custom/small")
+def test_new_family_appears_in_repair_prompt(tmp_path: Path) -> None:
+    out = invoke(tmp_path, "cross")
+    assert out.status == "success", out.error
+    a, b = out.metrics["attempts"]
+    assert a["prompt_families"] == ["interior_pointers"]
+    assert b["prompt_families"] == ["shared_nodes"]
+    assert out.prompts[0].id == "nontype.interior_pointers"
+    assert a["findings_count"] == 1 and b["findings_count"] == 0
+    first = (tmp_path / "logs/attempt-0/prompt.md").read_text()
+    repair = (tmp_path / "logs/attempt-1/prompt.md").read_text()
+    assert "## Interior" in first and "## Shared nodes" not in first
+    assert "## Shared nodes" in repair and "## Interior" not in repair
+    assert (
+        "evidence for shared_nodes" in repair
+        and "evidence for stored_interior" in first
+    )
+
+
+def test_no_findings_needs_no_opencode(tmp_path: Path) -> None:
+    out = invoke(tmp_path, "clean", model="custom/small")
     assert out.status == "success", out.error
     assert out.metrics["outcome"] == "no_target"
-    assert out.metrics["attempts"][0]["successes_count"] == 1
-    assert out.metrics["attempts"][0]["restricted_types_count"] == 0
-    assert out.metrics["attempts"][0]["changed_files"] == []
-    assert not (tmp_path / "logs/attempt-0/source.diff").read_bytes()
-    assert (tmp_path / "out/Cargo.lock").read_text() == "lock"
-    assert (tmp_path / "out/src/lib.rs").read_text() == "original"
+    assert out.metrics["attempts"] == [] and out.models == out.prompts == ()
+    assert out.usage and out.usage.calls == 0
+    assert not (tmp_path / "usage.jsonl").exists()
+    assert (tmp_path / "out/main.c").read_bytes() == (
+        tmp_path / "c/main.c"
+    ).read_bytes()
 
 
-def test_repair_continues_one_session_and_accounts_for_all_attempts(
-    tmp_path: Path,
-) -> None:
+def test_repair_uses_one_session_and_accounts_for_all_attempts(tmp_path: Path) -> None:
     out = invoke(tmp_path, "repair")
     assert out.status == "success", out.error
     attempts = out.metrics["attempts"]
     assert out.metrics["repair_attempts"] == 2
-    assert attempts[0]["build_exit"] == 101 and "test_exit" not in attempts[0]
-    assert "restricted_types_exit" not in attempts[0]
+    assert attempts[0]["build_exit"] == 2 and "findings_count" not in attempts[0]
     assert attempts[1]["failures_count"] == attempts[2]["successes_count"] == 1
+    assert "compile diagnostic" in (tmp_path / "logs/attempt-1/prompt.md").read_text()
+    assert "incorrect bytes" in (tmp_path / "logs/attempt-2/prompt.md").read_text()
     assert out.usage and out.usage.calls == 3 and out.usage.input_tokens == 42
     records = read_usage(tmp_path / "usage.jsonl")
     assert [r["attempt"] for r in records] == [1, 2, 3]
     assert [r["prompt_id"] for r in records] == [
-        "nontype." + ".".join(DEFAULT_FAMILIES),
+        "nontype." + ".".join(FAMILIES),
         "nontype.repair",
         "nontype.repair",
     ]
-    assert (tmp_path / "out/src/lib.rs").read_text() == "fixed"
 
 
-def test_restricted_types_are_repaired_before_testing(tmp_path: Path) -> None:
-    out = invoke(tmp_path, "restricted", max_repair_attempts=1)
+@pytest.mark.parametrize("case", ["partial", "worse"])
+def test_selects_earliest_best_passing_candidate(tmp_path: Path, case: str) -> None:
+    out = invoke(tmp_path, case, max_repair_attempts=2 if case == "partial" else 1)
     assert out.status == "success", out.error
-    first, repaired = out.metrics["attempts"]
-    assert first["build_exit"] == first["restricted_types_exit"] == 0
-    assert first["restricted_types_count"] == 2 and "test_exit" not in first
-    assert "attempt-0/restricted-types.json" in out.logs
-    assert "attempt-0/tests.json" not in out.logs
-    assert repaired["restricted_types_count"] == repaired["test_exit"] == 0
-    assert out.prompts[1].id == "nontype.repair"
-    assert (tmp_path / "out/src/lib.rs").read_text() == "fixed"
+    assert out.metrics["outcome"] == "partial"
+    assert out.metrics["findings_count"] == 1
+    assert out.metrics["selected_candidate"] == "attempt-0"
+    assert (tmp_path / "out/main.c").read_text().startswith("/* edit 0 */")
+    if case == "partial":
+        assert out.metrics["attempts"][-1]["findings_count"] == 0
+        assert out.metrics["attempts"][-1]["failures_count"] == 1
 
 
-@pytest.mark.parametrize("case", ["checker_error", "checker_malformed"])
-def test_checker_failure_stops_without_agent_repair(tmp_path: Path, case: str) -> None:
-    out = invoke(tmp_path, case)
-    assert out.status == "failure" and "checker" in str(out.error)
-    assert "attempt-0/restricted-types.stderr" in out.logs
-    assert out.metrics["repair_attempts"] == 0
-    assert "test_exit" not in out.metrics["attempts"][0]
-
-
-def test_no_target_cannot_bypass_restricted_types(tmp_path: Path) -> None:
-    out = invoke(tmp_path, "restricted_input")
-    assert out.status == "failure" and "restricted types" in str(out.error)
-    assert out.metrics["attempts"][0]["changed_files"] == []
-    assert "test_exit" not in out.metrics["attempts"][0]
-
-
-def test_variadic_repair_keeps_the_original_scope(tmp_path: Path) -> None:
-    out = invoke(tmp_path, "repair", families=["variadic"])
+@pytest.mark.parametrize("case", ["tie", "empty", "always_fail"])
+def test_original_is_a_valid_candidate(tmp_path: Path, case: str) -> None:
+    out = invoke(tmp_path, case, max_repair_attempts=1)
     assert out.status == "success", out.error
-    assert [p.id for p in out.prompts] == [
-        "nontype.variadic",
-        "nontype.repair",
-        "nontype.repair",
-    ]
-    for i in (1, 2):
-        repair = (tmp_path / f"logs/attempt-{i}/prompt.md").read_text()
-        assert "interior" not in repair
-
-
-def test_repair_stops_at_the_configured_limit(tmp_path: Path) -> None:
-    out = invoke(tmp_path, "always_fail", max_repair_attempts=1)
-    assert out.status == "failure"
-    assert out.metrics["repair_attempts"] == 1
-    assert [a["failures_count"] for a in out.metrics["attempts"]] == [1, 1]
+    assert out.metrics["selected_candidate"] == "baseline"
+    assert out.metrics["outcome"] == "partial" and out.metrics["repair_attempts"] == 1
+    assert (tmp_path / "out/main.c").read_bytes() == (
+        tmp_path / "c/main.c"
+    ).read_bytes()
+    assert not (tmp_path / "logs/selected.diff").read_bytes()
 
 
 @pytest.mark.parametrize(
     "case",
     [
-        "always_fail",
-        "restricted",
+        "analysis_error",
+        "malformed",
+        "sandbox_error",
+        "broken_input",
+        "bad_input",
         "no_tests",
         "skipped",
         "bad_exit",
-        "malformed",
         "error",
         "exit",
-        "empty",
         "incomplete",
-        "sandbox_error",
-        "lock_symlink",
+        "symlink",
     ],
 )
-def test_failed_candidates_are_never_published(tmp_path: Path, case: str) -> None:
-    out = invoke(tmp_path, case, max_repair_attempts=0)
+def test_validation_or_agent_failure_is_fatal(tmp_path: Path, case: str) -> None:
+    out = invoke(tmp_path, case)
     assert out.status == "failure" and out.error
-    assert out.metrics["outcome"] == "failed"
-    assert out.metrics["repair_attempts"] == 0
+    assert out.metrics["outcome"] == "failed" and out.metrics["repair_attempts"] == 0
+    if case == "analysis_error":
+        assert "analysis failed" in out.error
+        assert "findings_count" not in out.metrics["attempts"][0]
 
 
 @pytest.mark.parametrize(
@@ -460,11 +426,12 @@ def test_failed_candidates_are_never_published(tmp_path: Path, case: str) -> Non
         {"max_repair_attempts": -1},
         {"max_repair_attempts": True},
         {"families": []},
-        {"families": "variadic"},
+        {"families": "shared_nodes"},
         {"families": ["unknown"]},
-        {"families": ["interior_pointer"]},
-        {"families": [["variadic"]]},
-        {"families": ["variadic", "variadic"]},
+        {"families": ["variadic"]},
+        {"families": ["conflicting_accesses"]},
+        {"families": [["shared_nodes"]]},
+        {"families": ["shared_nodes", "shared_nodes"]},
         {"unsupported": 1},
     ],
 )
@@ -474,19 +441,18 @@ def test_invalid_settings(tmp_path: Path, config: dict[str, object]) -> None:
     assert not (tmp_path / "usage.jsonl").exists()
 
 
-def test_nontype_can_run_between_two_crat_stages() -> None:
+def test_nontype_output_can_feed_c2rust() -> None:
     config = PipelineConfig.from_dict(
         {
-            "run": {"provides": ["rust_project"]},
-            "pipeline": {"order": ["crat", "nontype", "crat_final"]},
+            "run": {"provides": ["c_project"]},
+            "pipeline": {"order": ["nontype", "c2rust"]},
             "stages": {
-                "crat": {"uses": "stages/crat-adapter"},
                 "nontype": {"uses": "stages/nontype"},
-                "crat_final": {"uses": "stages/crat-adapter"},
+                "c2rust": {"uses": "stages/c2rust-adapter"},
             },
         }
     )
     result, stages = validate_pipeline(config, ROOT)
     assert result.ok, result.errors
-    assert [s.manifest.id for s in stages] == ["crat", "nontype", "crat"]
-    assert "rust_project" in stages[1].manifest.produced_kinds()
+    assert stages[0].manifest.produced_kinds() == ("c_project",)
+    assert stages[1].manifest.requirement("c_project") == "required"

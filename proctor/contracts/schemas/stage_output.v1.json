@@ -12,6 +12,7 @@
     "outputs": {
       "type": "object",
       "properties": {
+        "c_project": { "type": ["string", "null"] },
         "rust_project": { "type": ["string", "null"] },
         "rule_set": { "type": ["string", "null"] },
         "artifacts_dir": { "type": ["string", "null"] }

@@ -68,6 +68,7 @@ passes = [
   "preprocess",
   "union",
   "void",
+  "pointer-epoch-split",
   "pointer",
   "io",
   "libc",
@@ -78,6 +79,10 @@ passes = [
   "split",
   "bin",
 ]
+
+[stages.crat_final.config.pass_args]
+pointer-epoch-split = ["--pointer-skip-reused-locals", "--pointer-skip-in-place"]
+pointer = ["--pointer-skip-preprocessing"]
 
 [stages.test_run]
 uses = "stages/test-infrastructure"

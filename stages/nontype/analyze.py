@@ -5,20 +5,26 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from analysis import (
-    FAMILIES,
-    AnalysisError,
-    InteriorPointer,
-    MixedOwnership,
-    OwnershipTransfer,
-    SharedNodes,
-    analyze,
-)
-from analysis.project import Location
+from analysis import FAMILIES, AnalysisError, analyze
 
 
-def where(loc: Location) -> str:
-    return f"{loc.file}:{loc.line}:{loc.column} ({loc.function})"
+def where(loc: dict) -> str:
+    return f"{loc['file']}:{loc['line']}:{loc['column']} ({loc['function']})"
+
+
+def describe(findings: list[dict]) -> str:
+    lines = [f"Findings: {len(findings)}"]
+    for f in findings:
+        lines.append(f"\n{f['family']} — {f['description']}")
+        if "bindings" in f:
+            lines.append("  Bindings: " + ", ".join(f["bindings"]))
+        else:
+            lines.append("  Regions: " + ", ".join(f["regions"]))
+            for site in f["allocation_sites"]:
+                lines.append("  Allocation at " + where(site))
+        for evidence in f["evidence"]:
+            lines.append(f"  {where(evidence['location'])}: {evidence['detail']}")
+    return "\n".join(lines)
 
 
 def main() -> None:
@@ -43,22 +49,11 @@ def main() -> None:
         )
     except AnalysisError as exc:
         parser.exit(1, f"Analysis failed: {exc}\n")
+    records = [asdict(f) for f in findings]
     if args.json:
-        print(json.dumps({"findings": [asdict(f) for f in findings]}, indent=2))
-        return
-    print(f"Findings: {len(findings)}")
-    for f in findings:
-        print(f"\n{f.family} — {f.description}")
-        if isinstance(
-            f, (MixedOwnership, OwnershipTransfer, InteriorPointer, SharedNodes)
-        ):
-            print("  Bindings: " + ", ".join(f.bindings))
-        else:
-            print("  Regions: " + ", ".join(f.regions))
-            for site in f.allocation_sites:
-                print("  Allocation at " + where(site))
-        for evidence in f.evidence:
-            print(f"  {where(evidence.location)}: {evidence.detail}")
+        print(json.dumps({"findings": records}, indent=2))
+    else:
+        print(describe(records))
 
 
 if __name__ == "__main__":

@@ -30,6 +30,7 @@ def sample_input() -> StageInput:
             test_package=Path("/data/tests"),
         ),
         outputs=OutputDestinations(
+            c_project=Path("/out/c"),
             rust_project=Path("/out/rust"),
             artifacts_dir=Path("/out/artifacts"),
         ),
@@ -48,7 +49,9 @@ def sample_output() -> StageOutput:
         status="success",
         stage_id="example",
         stage_version="0.1.0",
-        outputs=OutputDestinations(rust_project=Path("/out/rust")),
+        outputs=OutputDestinations(
+            c_project=Path("/out/c"), rust_project=Path("/out/rust")
+        ),
         config_used={"max_iterations": 5},
         models=(ModelInfo(provider="anthropic", model="claude-opus-4-8"),),
         usage=UsageSummary(calls=3, input_tokens=100, output_tokens=50),

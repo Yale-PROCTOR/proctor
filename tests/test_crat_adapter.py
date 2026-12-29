@@ -95,6 +95,24 @@ def test_void_is_opt_in_before_pointer() -> None:
     assert ADAPTER.resolve_pass_plan({"passes": passes}) == [(p, []) for p in passes]
 
 
+def test_selected_pointer_preprocessing_runs_separately() -> None:
+    flags = ["--pointer-skip-reused-locals", "--pointer-skip-in-place"]
+    plan = ADAPTER.resolve_pass_plan(
+        {
+            "passes": ["void", "pointer-epoch-split", "pointer"],
+            "pass_args": {
+                "pointer-epoch-split": flags,
+                "pointer": ["--pointer-skip-preprocessing"],
+            },
+        }
+    )
+    assert plan == [
+        ("void", []),
+        ("pointer-epoch-split", flags),
+        ("pointer", ["--pointer-skip-preprocessing"]),
+    ]
+
+
 def test_prepare_is_an_explicit_opt_in_branch() -> None:
     assert ADAPTER.resolve_pass_plan({"final_pass": "prepare"}) == [
         ("expand", []),

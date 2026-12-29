@@ -1,6 +1,8 @@
-"""Exercise the actual filesystem boundary with a shell in place of the model."""
+"""Exercise the C toolchain and sandbox with a shell in place of the model."""
 
+import json
 import os
+import shutil
 from pathlib import Path
 
 import pytest
@@ -13,36 +15,58 @@ def test_nontype_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.syspath_prepend(str(STAGE))
     from sandbox import Sandbox
 
-    # Avoid provider calls and npm downloads. Keep Bubblewrap, Rust and the
-    # test runner environment real.
     npm = tmp_path / "npm"
     npm.write_text("#!/bin/sh\necho /usr/bin/bash\n")
     npm.chmod(0o755)
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("UNRELATED_API_KEY", "hidden")
     monkeypatch.setenv("MOCK_API_KEY", "for-provider")
-    project = tmp_path / "project"
-    project.mkdir()
-    reference = tmp_path / "c-reference"
-    reference.mkdir()
-    (reference / "original.c").write_text("int main(void) {}")
     (tmp_path / "AGENTS.md").write_text("hidden")
     original = tmp_path / "original"
-    original.mkdir()
-    (original / "test_vectors").mkdir()
-    (original / "test_vectors/oracle").write_text("original")
-    (project / "test_vectors").mkdir()
-    sandbox = Sandbox(tmp_path, original)
+    vectors = original / "test_vectors"
+    vectors.mkdir(parents=True)
+    (original / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.12)\nproject(driver C)\n"
+        "add_executable(aux aux.c)\nadd_executable(driver main.c)\n"
+        "set_target_properties(aux PROPERTIES RUNTIME_OUTPUT_DIRECTORY bin)\n"
+    )
+    (original / "main.c").write_text(
+        """
+        #include <stdlib.h>
+        #include <stdio.h>
+        typedef struct Node { struct Node *next; } Node;
+        int main(void) {
+            Node *a = calloc(1, sizeof(Node)), *b = calloc(1, sizeof(Node));
+            a->next = b;
+            b->next = a;
+            puts("driver");
+            return a->next->next != a;
+        }
+        """
+    )
+    (original / "aux.c").write_text(
+        '#include <stdio.h>\nint main(void) { puts("other"); return 7; }'
+    )
+    vector = {"argv": [], "stdin": "", "stdout": {"pattern": "driver\n"}, "rc": 0}
+    (vectors / "default.json").write_text(json.dumps(vector))
+    (vectors / "other.json").write_text(
+        json.dumps(dict(vector, binary="aux", rc=7, stdout={"pattern": "other\n"}))
+    )
+    project = tmp_path / "project"
+    shutil.copytree(original, project)
+    sandbox = Sandbox(tmp_path, original, ("shared_nodes",), "driver")
     probe = f"""
         test "$PWD" = /project
         test -z "$UNRELATED_API_KEY"
         test ! -f "{tmp_path}/AGENTS.md"
         test ! -f "{STAGE}/main.py"
         test ! -e /opt/bin/crat-finder
-        test -f test_vectors/oracle
-        test ! -w test_vectors/oracle
+        test ! -w /opt/bin/nontype
+        test ! -w CMakeLists.txt
+        test -f test_vectors/default.json
+        test ! -w test_vectors/default.json
     """
-    sandbox.run(
+    result = sandbox.run(
         project,
         [
             "opencode",
@@ -50,14 +74,21 @@ def test_nontype_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
             probe
             + """
             test "$MOCK_API_KEY" = for-provider
-            test -r /c-reference/original.c
-            test ! -w /c-reference/original.c
-            touch "$HOME/session" edited
-        """,
+            touch "$HOME/session"
+            nontype analyze | grep -q 'shared_nodes'
+            echo '#include <stdio.h>' > main.c
+            echo 'int main(void) { puts("driver"); return 0; }' >> main.c
+            nontype analyze | grep -q 'Findings: 0'
+            nontype build
+            test -x /tmp/nontype-build/driver
+            nontype test
+            """,
         ],
         provider="mock",
-        check=True,
+        capture_output=True,
     )
+    assert result.returncode == 0, (result.stderr, result.stdout)
+    assert json.loads(result.stdout)["successes_count"] == 2
     sandbox.run(
         project,
         ["opencode", "-ec", 'test -f "$HOME/session"'],
@@ -73,9 +104,23 @@ def test_nontype_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
             + """
             test -z "$MOCK_API_KEY"
             test ! -f "$HOME/session"
-            test ! -e /c-reference
-            test -f edited
+            test ! -e /opt/bin/opencode
+            test ! -w main.c
+            test ! -e /tmp/nontype-build
         """,
         ],
         check=True,
     )
+    for source, expected in ((original, 1), (project, 0)):
+        result = sandbox.run(
+            source, ["nontype", "validate"], capture_output=True, check=True
+        )
+        report = json.loads(result.stdout)
+        assert report["build_exit"] == report["test_exit"] == 0
+        assert len(report["findings"]) == expected
+        assert report["tests"]["successes_count"] == 2
+    (project / "aux.c").write_text("int main(void) { return 1; }")
+    result = sandbox.run(
+        project, ["nontype", "validate"], capture_output=True, check=True
+    )
+    assert json.loads(result.stdout)["tests"]["failures_count"] == 1

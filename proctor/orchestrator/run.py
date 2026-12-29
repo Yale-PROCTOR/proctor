@@ -111,6 +111,7 @@ def record_inputs(run_dir: Path, supplied: dict[str, Path]) -> dict[str, Path]:
 def _stage_dests(stage_run_dir: Path, validated: ValidatedStage) -> OutputDestinations:
     produces = validated.manifest.produces
     return OutputDestinations(
+        c_project=(stage_run_dir / "out" / "c") if produces.get("c_project") else None,
         rust_project=(stage_run_dir / "out" / "rust")
         if produces.get("rust_project")
         else None,
@@ -149,7 +150,7 @@ def _produced_state(
         path = reported if reported is not None else dest
         if path is None:
             return {}, f"stage declares produces.{kind} but reported no path"
-        if kind == "rust_project" and not path.is_dir():
+        if kind in ("c_project", "rust_project") and not path.is_dir():
             return {}, f"declared output {kind} missing at {path}"
         if kind == "rule_set" and not path.is_file():
             return {}, f"declared output {kind} missing at {path}"

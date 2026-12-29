@@ -1,16 +1,15 @@
 id = "nontype"
-version = "0.7.0"
-description = "Recover heterogeneous allocations, mixed ownership, internal aliasing, conflicting accesses and local variadic interfaces in one session before Crat."
+version = "0.8.0"
+description = "Analyze and restructure C pointer relationships before C2Rust, using one session and the supplied C tests."
 exec = ["uv", "run", "--project", "../..", "python3", "main.py"]
 
 [requires]
-rust_project = "required"
-c_project = "optional"
+c_project = "required"
 
 [produces]
-rust_project = true
+c_project = true
 
 [config]
-families = { type = "array", default = ["heterogeneous_allocation", "mixed_ownership", "internal_aliasing", "conflicting_accesses", "variadic"], doc = "Select one or more of heterogeneous_allocation, mixed_ownership, internal_aliasing, conflicting_accesses and variadic in prompt order." }
+families = { type = "array", default = ["heterogeneous_allocation", "mixed_ownership", "ownership_transfer", "interior_pointers", "shared_nodes"], doc = "Enabled C analyses in prompt order. interior_pointers covers stored interior pointers and local cursors." }
 model = { type = "string", default = "openrouter/openai/gpt-6.2-sol", doc = "OpenCode provider/model identifier" }
-max_repair_attempts = { type = "integer", default = 2, doc = "Additional invocations after a failed build, restricted type check or test. Zero disables repair." }
+max_repair_attempts = { type = "integer", default = 2, doc = "Additional attempts for a failed C build, failed tests or remaining findings. Zero disables repair." }

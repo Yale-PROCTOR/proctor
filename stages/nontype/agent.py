@@ -1,4 +1,4 @@
-"""One private OpenCode session per Rust project."""
+"""One private OpenCode session per C project."""
 
 from __future__ import annotations
 
@@ -14,12 +14,9 @@ from proctor.usage.tracker import UsageTracker
 
 
 class OpenCode:
-    def __init__(
-        self, request: StageInput, model: str, project: Path, families: list[str]
-    ) -> None:
+    def __init__(self, request: StageInput, model: str, project: Path) -> None:
         self.model = ModelInfo(*model.split("/", 1))
         self.project = project
-        self.transformation = ".".join(families)
         self.session = None
         self.steps: list[Usage] = []
         self.prompts: list[PromptUse] = []
@@ -41,9 +38,11 @@ class OpenCode:
             reasoning_tokens=sum(s.reasoning_tokens or 0 for s in self.steps),
         )
 
-    def run(self, prompt: str, logs: Path, sandbox: Sandbox) -> str:
-        purpose = "repair" if self.prompts else self.transformation
-        self.prompts.append(PromptUse(f"nontype.{purpose}", 3))
+    def run(
+        self, prompt: str, families: list[str], logs: Path, sandbox: Sandbox
+    ) -> None:
+        purpose = "repair" if self.prompts else ".".join(families)
+        self.prompts.append(PromptUse(f"nontype.{purpose}", 4))
         (logs / "prompt.md").write_text(prompt, encoding="utf-8")
         attachment = self.project / ".nontype-prompt.md"
         attachment.unlink(missing_ok=True)
@@ -63,7 +62,7 @@ class OpenCode:
         if self.session:
             command.extend(["--session", self.session])
         else:
-            command.extend(["--title", "Recover Rust abstractions"])
+            command.extend(["--title", "Recover C pointer relationships"])
         command.append("Follow the attached instructions in this project.")
         trajectory = logs / "trajectory.jsonl"
         with trajectory.open("wb") as out, (logs / "agent.stderr").open("wb") as err:
@@ -74,7 +73,7 @@ class OpenCode:
                 stdout=out,
                 stderr=err,
             )
-        reply, reason = self._read_events(trajectory, prompt)
+        reason = self._read_events(trajectory, prompt)
         if result.returncode:
             raise RuntimeError(
                 f"OpenCode exited with {result.returncode}. See {logs.name}/agent.stderr"
@@ -83,15 +82,13 @@ class OpenCode:
             raise RuntimeError(
                 f"OpenCode did not finish normally. See {logs.name}/trajectory.jsonl"
             )
-        return reply
 
-    def _read_events(self, path: Path, prompt: str) -> tuple[str, str | None]:
+    def _read_events(self, path: Path, prompt: str) -> str | None:
         metadata = RequestMetadata(
             prompt_id=self.prompts[-1].id,
             prompt_version=self.prompts[-1].version,
             prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(),
         )
-        reply = ""
         reason = None
         start = None
         with path.open(encoding="utf-8") as stream:
@@ -105,9 +102,7 @@ class OpenCode:
                         f"OpenCode reported an error. See {path.parent.name}/{path.name}"
                     )
                 part = event.get("part", {})
-                if kind == "text":
-                    reply = part["text"]
-                elif kind == "step_start":
+                if kind == "step_start":
                     reason = None
                     start = event.get("timestamp")
                 elif kind == "step_finish":
@@ -137,4 +132,4 @@ class OpenCode:
                             finish_reason=reason,
                             attempt=len(self.prompts),
                         )
-        return reply.strip(), reason
+        return reason

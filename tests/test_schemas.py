@@ -44,6 +44,16 @@ def test_sample_output_conforms() -> None:
     assert _errors(_validator("stage_output.v1.json"), sample_output().to_dict()) == []
 
 
+@pytest.mark.parametrize("kind", ["input", "output"])
+def test_c_project_destination_is_optional_and_typed(kind: str) -> None:
+    payload = (sample_input() if kind == "input" else sample_output()).to_dict()
+    schema = _validator(f"stage_{kind}.v1.json")
+    assert payload["outputs"].pop("c_project") == "/out/c"
+    assert not _errors(schema, payload)
+    payload["outputs"]["c_project"] = 1
+    assert _errors(schema, payload)
+
+
 def test_schema_rejects_failure_without_error() -> None:
     payload = sample_output().to_dict()
     payload["status"] = "failure"

@@ -9,13 +9,28 @@ after_each_stage = false
 
 [pipeline]
 order = [
+  "nontype",
   "c2rust",
   "crat",
   "test_setup",
-  "nontype",
   "crat_final",
   "test_run",
 ]
+
+[stages.nontype]
+uses = "stages/nontype"
+timeout_s = 10800
+
+[stages.nontype.config]
+families = [
+  "heterogeneous_allocation",
+  "mixed_ownership",
+  "ownership_transfer",
+  "interior_pointers",
+  "shared_nodes",
+]
+model = "openrouter/openai/gpt-6.2-sol"
+max_repair_attempts = 2
 
 [stages.c2rust]
 uses = "stages/c2rust-adapter"
@@ -59,20 +74,6 @@ strategy = "cando2"
 vectors = "test_vectors"
 rustflags = ["-Zon-broken-pipe=inherit"]
 
-[stages.nontype]
-uses = "stages/nontype"
-timeout_s = 10800
-
-[stages.nontype.config]
-families = [
-  "heterogeneous_allocation",
-  "mixed_ownership",
-  "internal_aliasing",
-  "conflicting_accesses",
-]
-model = "openrouter/openai/gpt-6.2-sol"
-max_repair_attempts = 2
-
 [stages.crat_final]
 uses = "stages/crat-adapter"
 timeout_s = 600
@@ -83,6 +84,7 @@ passes = [
   "preprocess",
   "union",
   "void",
+  "pointer-epoch-split",
   "pointer",
   "io",
   "libc",
@@ -93,6 +95,10 @@ passes = [
   "split",
   "bin",
 ]
+
+[stages.crat_final.config.pass_args]
+pointer-epoch-split = ["--pointer-skip-reused-locals", "--pointer-skip-in-place"]
+pointer = ["--pointer-skip-preprocessing"]
 
 [stages.test_run]
 uses = "stages/test-infrastructure"

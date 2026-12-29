@@ -439,6 +439,58 @@ def test_resume_reuses_everything(tmp_path: Path) -> None:
     assert _markers(first.run_dir) == before  # nothing re-ran
 
 
+def test_c_project_output_reaches_next_stage_and_survives_resume(
+    tmp_path: Path,
+) -> None:
+    stage = tmp_path / "transform"
+    stage.mkdir()
+    (stage / "stage.toml").write_text(
+        'id = "transform"\nversion = "1"\nexec = ["python3", "main.py"]\n'
+        '[requires]\nc_project = "required"\n[produces]\nc_project = true\n'
+    )
+    (stage / "main.py").write_text(
+        """import json, shutil, sys
+from pathlib import Path
+request = json.loads(Path(sys.argv[2]).read_text())
+src = Path(request["inputs"]["c_project"])
+dst = Path(request["outputs"]["c_project"])
+shutil.copytree(src, dst)
+with (dst / "main.c").open("a") as f:
+    f.write(request["stage_id"])
+Path(sys.argv[4]).write_text(json.dumps({
+    "schema_version": 1, "stage_id": request["stage_id"], "status": "success",
+    "outputs": {"c_project": str(dst)}
+}))
+"""
+    )
+    config = PipelineConfig.from_dict(
+        {
+            "run": {"provides": ["c_project"]},
+            "pipeline": {"order": ["first", "next"]},
+            "stages": {name: {"uses": "transform"} for name in ("first", "next")},
+        }
+    )
+    source = tmp_path / "original"
+    source.mkdir()
+    (source / "main.c").write_text("input")
+    run = start_run(
+        config,
+        tmp_path,
+        name="test",
+        supplied_inputs={"c_project": source},
+        config_files=[],
+        overrides=[],
+    )
+    assert run.ok
+    first = run.run_dir / "stages/00-first/out/c"
+    assert (first / "main.c").read_text() == "inputfirst"
+    assert (run.final["c_project"] / "main.c").read_text() == "inputfirstnext"
+    assert (run.run_dir / "inputs/c/main.c").read_text() == "input"
+    again = resume_run(run.run_dir, tmp_path, force_from="next")
+    assert [s.status for s in again.stages] == ["reused", "success"]
+    assert (again.final["c_project"] / "main.c").read_text() == "inputfirstnext"
+
+
 def test_resume_reruns_after_config_change(tmp_path: Path) -> None:
     config = _config({"a": {"marker": "A"}, "b": {"marker": "B"}})
     first = _start(config, tmp_path, _source_project(tmp_path))
