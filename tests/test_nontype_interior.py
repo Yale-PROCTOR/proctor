@@ -240,6 +240,94 @@ def test_writing_aliases_and_direct_base_uses(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    "body",
+    [
+        """
+        struct Cell *cur = &q->cells[i];
+        if (cur->keep) link = &cur->next;
+        else *link = cur->next;
+        """,
+        """
+        if (!q->cells[i].keep) *link = q->cells[i].next;
+        else link = &q->cells[i].next;
+        """,
+    ],
+)
+def test_loop_carries_link_to_previous_array_element(tmp_path: Path, body: str) -> None:
+    [finding] = positions(
+        tmp_path,
+        f"""
+        struct Cell {{ int next, keep; }};
+        struct Queue {{ int head; struct Cell *cells; }};
+        static void remove_dead(struct Queue *q) {{
+            int *link = &q->head;
+            while (*link >= 0) {{
+                int i = *link;
+                {body}
+            }}
+        }}
+        int main(void) {{
+            struct Queue q = {{ -1, 0 }};
+            remove_dead(&q);
+        }}
+        """,
+    )
+    assert finding.family == "local_cursor"
+    assert {"q.cells", "link"}.issubset(finding.bindings)
+    assert any("next iteration" in e.detail for e in finding.evidence)
+    assert any("Write through link" in e.detail for e in finding.evidence)
+
+
+def test_nullable_previous_position_and_pointer_array(tmp_path: Path) -> None:
+    [finding] = positions(
+        tmp_path,
+        """
+        struct Item { int id; };
+        int main(void) {
+            struct Item cells[3] = {0};
+            struct Item *pointers[3] = {cells, cells + 1, cells + 2};
+            int *prev = 0, *other = 0;
+            for (int i = 0; i < 3; ++i) {
+                cells[i].id++;
+                if (prev) *prev = i;
+                prev = &cells[i].id;
+                pointers[i]->id++;
+                if (other) *other = i;
+                other = &pointers[i]->id;
+            }
+        }
+        """,
+    )
+    assert finding.bindings == ("cells", "prev")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "cells[i].tag = 1; link = &cells[i].next;",
+        "if (cells[i].tag) link = &cells[i].next;",
+        "*link = other[i].next; link = &cells[i].next;",
+        "*link = cells[i].next; link = &cells[i].next; link = &head;",
+    ],
+)
+def test_no_carried_conflict_after_last_use_or_reset(tmp_path: Path, body: str) -> None:
+    assert not positions(
+        tmp_path,
+        f"""
+        struct Cell {{ int next, tag; }};
+        int main(void) {{
+            struct Cell cells[2] = {{0}}, other[2] = {{0}};
+            int head = 0, *link = &head;
+            for (int n = 0; n < 2; ++n) {{
+                int i = *link;
+                {body}
+            }}
+        }}
+        """,
+    )
+
+
+@pytest.mark.parametrize(
     "code",
     [
         "char *p = s, *end = s+4; while (p < end && *p) ++p; return p-s;",

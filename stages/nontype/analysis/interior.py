@@ -94,10 +94,16 @@ class _Use:
     reads: dict[int, Cursor] = field(default_factory=dict)
     writes: dict[int, Cursor] = field(default_factory=dict)
     end: int = 0
+    carried: bool = False
 
     def during(self, events: dict[int, Cursor]) -> Cursor | None:
         # Reading the base to create this cursor doesn't count as a conflict.
         return next((v for i, v in events.items() if self.start < i <= self.end), None)
+
+    def origin_detail(self, base: Path) -> str:
+        if self.carried:
+            return f"{_name(self.path)} points into {_name(base)} on the next iteration"
+        return f"{_name(self.path)} derived from {_name(base)}"
 
 
 @dataclass
@@ -187,6 +193,7 @@ class _Body:
         self.saved: dict[Path, list[tuple[Path, _Ref, Cursor]]] = defaultdict(list)
         self.active: dict[Path, _Use] = {}
         self.groups: dict[Path, list[_Use]] = defaultdict(list)
+        self.positions: dict[Path, dict[Path, _Use]] = {}
         self.replacements: set[tuple[Path, Cursor]] = set()
         self.time = 0
 
@@ -242,9 +249,13 @@ class _Body:
         self.access(ref, e)
 
     def assign(self, dst: Path, src: _Ref | None, e: Cursor) -> None:
+        self.positions.pop(dst, None)
         if not src:
             self.alias.pop(dst, None)
             self.active.pop(dst, None)
+            if self.analysis.local and not _persistent(dst[-1]):
+                # Even a null initial value may become a cursor after a loop edge.
+                self.use(_Ref(dst))
             return
         orig = self.origin(src)
         if src.path == dst or orig.path == dst:
@@ -263,6 +274,8 @@ class _Body:
                 row.born = e
                 if orig.shifted:
                     row.move = e
+                    if orig.address or src.shifted:
+                        self.positions[dst] = {orig.path: row}
 
     def stores(self) -> None:
         for root, items in self.saved.items():
@@ -308,6 +321,35 @@ class _Body:
                             (_Store(root, dst, e, src.shifted, False), self.fn)
                         )
 
+    def carry_cursors(self, start: int, incoming: dict[Path, _Use]) -> None:
+        # A cursor may first point outside a buffer, then be assigned a
+        # position in it. Replay the uses of the incoming value with the
+        # new origin, stopping at the last actual use before rebinding.
+        for path, positions in self.positions.items():
+            prev = incoming.get(path)
+            if not prev:
+                continue
+            reads = {i: e for i, e in prev.reads.items() if i > start}
+            writes = {i: e for i, e in prev.writes.items() if i > start}
+            end = max((*reads, *writes), default=0)
+            if not end:
+                continue
+            for base, row in positions.items():
+                if row.start <= start or prev in self.groups[base]:
+                    continue
+                self.groups[base].append(
+                    _Use(
+                        path,
+                        start,
+                        row.born,
+                        row.move,
+                        reads,
+                        writes,
+                        end,
+                        carried=True,
+                    )
+                )
+
     def cursors(self) -> None:
         for base, group in self.groups.items():
             names = set()
@@ -345,16 +387,14 @@ class _Body:
                         else f"Write through {_name(writer)}"
                     )
                     evidence = [
-                        self.evidence(
-                            row.born, f"{_name(row.path)} derived from {_name(base)}"
-                        ),
+                        self.evidence(row.born, row.origin_detail(base)),
                         self.evidence(at, detail),
                     ]
                     if use and (peer.path != base or not change):
                         detail = (
                             f"Use of {_name(base)} while {_name(row.path)} is live"
                             if peer.path == base
-                            else f"{_name(peer.path)} derived from {_name(base)}"
+                            else peer.origin_detail(base)
                         )
                         evidence.append(self.evidence(use, detail))
             if evidence:
@@ -441,6 +481,19 @@ class _Body:
         if kind == K.MEMBER_REF_EXPR and children:
             base = self.visit(children[0], address=True)
             if base:
+                # A field address in an indexed slot borrows the array,
+                # even when the slot is accessed through a temporary.
+                if (
+                    address
+                    and self.origin(base).shifted
+                    and e.type.get_canonical().kind != T.POINTER
+                ):
+                    return _Ref(base.path, True)
+                if base.shifted and not address:
+                    # Track the element access without merging pointer
+                    # members from different array elements into one field.
+                    self.access(base, e, write)
+                    return None
                 if address or e.type.get_canonical().kind in _PTR:
                     # Header fields in two translation units have different
                     # libclang cursors even when they refer to the same slot.
@@ -453,6 +506,8 @@ class _Body:
         if kind == K.ARRAY_SUBSCRIPT_EXPR:
             ref = self.visit(children[0])
             self.visit(children[1])
+            if address and ref and e.type.get_canonical().kind != T.POINTER:
+                return _Ref(ref.path, True)
             self.access(ref, e, write)
             return None
         if kind == K.UNARY_OPERATOR:
@@ -516,14 +571,22 @@ class _Body:
             cond, yes, no = children
             self.visit(cond)
             alias, active = self.alias.copy(), self.active.copy()
+            positions = self.positions.copy()
             self.visit(yes)
             self.alias, self.active = alias, active
+            then_positions, self.positions = self.positions, positions
             self.visit(no)
+            # Either branch can supply the address used on the next iteration.
+            for path, targets in then_positions.items():
+                self.positions[path] = targets | self.positions.get(path, {})
             return None
         start = self.time
+        if kind in _LOOP and self.analysis.local:
+            incoming = self.active.copy()
         for c in children:
             self.visit(c)
-        if kind in _LOOP:
+        if kind in _LOOP and self.analysis.local:
+            self.carry_cursors(start, incoming)
             for row in self.active.values():
                 if row.start < start < row.end:
                     row.end = self.time
