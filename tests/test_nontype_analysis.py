@@ -128,6 +128,127 @@ def test_recovery_in_consumer_and_one_byte_tag(tmp_path: Path) -> None:
     assert {e.location.function for e in finding.evidence} == {"make", "tag"}
 
 
+def test_indexed_header_accessed_through_a_table(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        pool="""
+        #include <stdlib.h>
+        enum { LINK, LENGTH, PREFIX = 3 };
+        static void *reserve(size_t n) { return malloc(n); }
+        static char *lookup(char **table, size_t offset) {
+            void **item = (void **)table[1];
+            if (item && offset < ((size_t *)item)[LENGTH])
+                return (char *)item + PREFIX * sizeof(size_t) + offset;
+            return NULL;
+        }
+        static void insert(char **table, size_t n) {
+            size_t bytes = sizeof(size_t) * PREFIX + n;
+            void **p = reserve(bytes);
+            p[LINK] = table[1];
+            ((size_t *)p)[LENGTH] = n;
+            table[1] = (char *)p;
+        }
+        int main(int argc, char **argv) {
+            char **table = calloc(2, sizeof *table);
+            for (int i = 0; i < argc; ++i) {
+                if (lookup(table, 0)) break;
+                insert(table, argc);
+            }
+        }
+        """,
+    )
+    [finding] = analyze(tmp_path, cc, families=("heterogeneous_allocation",))
+    assert [s.function for s in finding.allocation_sites] == ["insert"]
+    assert [e.location.function for e in finding.evidence] == [
+        "lookup",
+        "insert",
+        "insert",
+    ]
+    assert "trailing payload" in finding.regions
+
+
+@pytest.mark.parametrize("prefix", ["2 * sizeof *p", "sizeof(size_t[2])"])
+def test_indexed_header_returned_by_a_constructor(tmp_path: Path, prefix: str) -> None:
+    cc = database(
+        tmp_path,
+        storage=f"""
+        #include <stdlib.h>
+        void **make(size_t n) {{
+            void **p = malloc(n + {prefix});
+            p[0] = NULL;
+            ((size_t *)p)[1] = n;
+            return p;
+        }}
+        """,
+        use="""
+        #include <stdlib.h>
+        void **make(size_t);
+        static char *contents(void **p) { return (char *)&p[2]; }
+        int main(void) { return !contents(make(5)); }
+        """,
+    )
+    [finding] = analyze(tmp_path, cc, families=("heterogeneous_allocation",))
+    assert [s.function for s in finding.allocation_sites] == ["make"]
+    assert {e.location.function for e in finding.evidence} == {"make", "contents"}
+
+
+def test_indexed_header_with_backwards_access_counts_once(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        storage="""
+        #include <stdlib.h>
+        char *create(size_t n) {
+            size_t prefix = 3 * sizeof(size_t);
+            void **p = malloc(n + prefix);
+            p[0] = NULL;
+            ((size_t *)p)[1] = n;
+            char *payload = (char *)p + prefix;
+            payload[-1] = 1;
+            return payload;
+        }
+        int main(void) { return !create(3); }
+        """,
+    )
+    [finding] = analyze(tmp_path, cc, families=("heterogeneous_allocation",))
+    assert any("before" in e.detail for e in finding.evidence)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "view"),
+    [
+        ("p[0]", "p[1]", "table[0] + prefix"),
+        ("words[0]", "words[1]", "table[0] + prefix"),
+        ("p[0]", "words[0]", "table[0] + prefix"),
+        ("p[0]", "words[2]", "table[0] + prefix"),
+        ("p[0]", "words[1]", "table[0] + 1"),
+        ("p[0]", "words[1]", "table[1] + prefix"),
+    ],
+)
+def test_indexed_header_needs_distinct_words_and_matching_view(
+    tmp_path: Path, first: str, second: str, view: str
+) -> None:
+    cc = database(
+        tmp_path,
+        buffers=f"""
+        #include <stdlib.h>
+        #define prefix (2 * sizeof(size_t))
+        static char *view(char **table) {{ return {view}; }}
+        static void *reserve(size_t n) {{ return malloc(n); }}
+        int main(int n, char **argv) {{
+            char **table = reserve(2 * sizeof *table);
+            void **p = reserve(prefix + n + sizeof(size_t));
+            size_t *words = (size_t *)p;
+            {first} = 0;
+            {second} = 0;
+            table[0] = (char *)p;
+            table[1] = reserve(prefix + n);
+            return !view(table);
+        }}
+        """,
+    )
+    assert not analyze(tmp_path, cc, families=("heterogeneous_allocation",))
+
+
 def test_independent_regions_are_not_combined(tmp_path: Path) -> None:
     cc = database(
         tmp_path,

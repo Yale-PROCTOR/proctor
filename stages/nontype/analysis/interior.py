@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from clang.cindex import Cursor, CursorKind as K, StorageClass, TypeKind as T
 
-from .project import Evidence, Project, operator, symbol, unwrap
+from .project import Evidence, Project, integer_constant, operator, symbol, unwrap
 
 STORED = "stored_interior"
 LOCAL = "local_cursor"
@@ -80,6 +80,8 @@ class _Summary:
     # separately at each call, so two uses of a helper never share a base.
     writes: set[tuple[int, Path]] = field(default_factory=set)
     returns: set[tuple[int, Path, bool]] = field(default_factory=set)
+    # A helper may access or return pointers from several distinct entries.
+    entries: set[tuple[int, int, str]] = field(default_factory=set)
     allocates: bool = False
 
 
@@ -95,12 +97,20 @@ class _Use:
     writes: dict[int, Cursor] = field(default_factory=dict)
     end: int = 0
     carried: bool = False
+    entry: int | None = None
+
+    @property
+    def label(self) -> str:
+        name = _name(self.path)
+        return name if self.entry is None else f"{name}[{self.entry}]"
 
     def during(self, events: dict[int, Cursor]) -> Cursor | None:
         # Reading the base to create this cursor doesn't count as a conflict.
         return next((v for i, v in events.items() if self.start < i <= self.end), None)
 
     def origin_detail(self, base: Path) -> str:
+        if self.entry is not None:
+            return f"{self.label} retains {_name(base)}"
         if self.carried:
             return f"{_name(self.path)} points into {_name(base)} on the next iteration"
         return f"{_name(self.path)} derived from {_name(base)}"
@@ -192,6 +202,7 @@ class _Body:
         self.owners: dict[Cursor, set[Path]] = defaultdict(set)
         self.saved: dict[Path, list[tuple[Path, _Ref, Cursor]]] = defaultdict(list)
         self.active: dict[Path, _Use] = {}
+        self.entries: dict[tuple[Cursor, int], _Use] = {}
         self.groups: dict[Path, list[_Use]] = defaultdict(list)
         self.positions: dict[Path, dict[Path, _Use]] = {}
         self.replacements: set[tuple[Path, Cursor]] = set()
@@ -250,6 +261,8 @@ class _Body:
 
     def assign(self, dst: Path, src: _Ref | None, e: Cursor) -> None:
         self.positions.pop(dst, None)
+        if self.entries:
+            self.entries = {k: v for k, v in self.entries.items() if v.path != dst}
         if not src:
             self.alias.pop(dst, None)
             self.active.pop(dst, None)
@@ -276,6 +289,46 @@ class _Body:
                     row.move = e
                     if orig.address or src.shifted:
                         self.positions[dst] = {orig.path: row}
+
+    def entry_table(self, ref: _Ref) -> Cursor | None:
+        origin = self.origin(ref)
+        if origin.shifted or len(origin.path) != 1:
+            return None
+        return origin.path[0]
+
+    def save_entry(self, dst: Cursor, src: _Ref | None, e: Cursor) -> None:
+        if (
+            dst.kind != K.ARRAY_SUBSCRIPT_EXPR
+            or dst.type.get_canonical().kind != T.POINTER
+        ):
+            return
+        array, subscript = dst.get_children()
+        table = unwrap(array)
+        if table.kind != K.DECL_REF_EXPR:
+            return
+        decl = self.entry_table(_Ref((table.referenced,)))
+        if decl is None or decl.kind != K.VAR_DECL or _persistent(decl):
+            return
+        index = integer_constant(subscript)
+        if index is None:
+            return
+        self.entries.pop((decl, index), None)
+        if src and (base := self.origin(src)).path != (decl,):
+            # Start the backing pointer's lifetime before recording the entry.
+            self.use(base)
+            row = _Use((decl,), self.time, e, entry=index)
+            self.entries[decl, index] = row
+            self.groups[base.path].append(row)
+
+    def use_entry(self, ref: _Ref, index: int, effect: str, e: Cursor) -> None:
+        table = self.entry_table(ref)
+        if table is None:
+            return
+        if table in self.params:
+            self.summary.entries.add((self.params[table], index, effect))
+        elif row := self.entries.get((table, index)):
+            row.end = self.time
+            (row.writes if effect == "write" else row.reads)[self.time] = e
 
     def stores(self) -> None:
         for root, items in self.saved.items():
@@ -358,9 +411,15 @@ class _Body:
                 if row.path == base or not row.end:
                     continue
                 for peer in group:
-                    if row.path == peer.path or not (row.move or peer.move):
+                    if peer.entry is not None or row.path == peer.path:
                         continue
-                    if peer.path == base:
+                    if row.entry is not None:
+                        # Rebinding the source doesn't change the saved entry.
+                        if peer.start > row.start:
+                            continue
+                    elif not (row.move or peer.move):
+                        continue
+                    if peer.path == base or row.entry is not None:
                         # Owners can be used before and after a temporary
                         # borrow. Require an actual use within the interval.
                         change = row.during(peer.writes)
@@ -379,21 +438,26 @@ class _Body:
                     names.update((_name(base), _name(row.path), _name(peer.path)))
                     if evidence:
                         continue
-                    writer = peer.path if change else row.path
+                    writer = peer if change else row
                     at = change or next(iter(row.writes.values()))
                     detail = (
-                        f"Owner of {_name(writer)} passed for replacement"
-                        if (writer, at) in self.replacements
-                        else f"Write through {_name(writer)}"
+                        f"Owner of {writer.label} passed for replacement"
+                        if (writer.path, at) in self.replacements
+                        else f"Write through {writer.label}"
                     )
                     evidence = [
                         self.evidence(row.born, row.origin_detail(base)),
                         self.evidence(at, detail),
                     ]
-                    if use and (peer.path != base or not change):
+                    if row.entry is not None and change:
+                        last = row.reads.get(row.end) or row.writes[row.end]
+                        evidence.append(
+                            self.evidence(last, f"Access through {row.label}")
+                        )
+                    elif use and (peer.path != base or not change):
                         detail = (
-                            f"Use of {_name(base)} while {_name(row.path)} is live"
-                            if peer.path == base
+                            f"Use of {peer.label} while {row.label} is live"
+                            if peer.path == base or row.entry is not None
                             else peer.origin_detail(base)
                         )
                         evidence.append(self.evidence(use, detail))
@@ -407,13 +471,18 @@ class _Body:
                     )
                 )
 
-    def call(self, e: Cursor) -> _Ref | None:
+    def call(self, e: Cursor, through: str) -> _Ref | None:
         args = [self.visit(arg) for arg in e.get_arguments()]
         fn = e.referenced
         if not fn:
             return None
         name = fn.spelling
         summary = self.analysis.summaries.get(symbol(fn), _Summary())
+        for i, index, effect in summary.entries:
+            if effect == "return":
+                effect = through
+            if effect and i < len(args) and (arg := args[i]):
+                self.use_entry(arg, index, effect, e)
         for i, r in enumerate(args):
             self.access(r, e, _WRITE.get(name) == i)
         if name in _DROP and args and (arg := args[0]):
@@ -455,7 +524,11 @@ class _Body:
         )
 
     def visit(
-        self, node: Cursor, write: bool = False, address: bool = False
+        self,
+        node: Cursor,
+        write: bool = False,
+        address: bool = False,
+        through: str = "",
     ) -> _Ref | None:
         e = unwrap(node)
         kind = e.kind
@@ -467,7 +540,7 @@ class _Body:
                 else None
             )
         if kind == K.CALL_EXPR:
-            return self.call(e)
+            return self.call(e, through)
         children = list(e.get_children())
         if kind == K.VAR_DECL:
             if children:
@@ -478,8 +551,13 @@ class _Body:
                     if self.fresh(init):
                         self.owned((e,))
             return None
+        # Track how a pointer loaded from an entry is consumed, separately
+        # from reading or overwriting the entry itself.
+        effect = "write" if write else "read"
         if kind == K.MEMBER_REF_EXPR and children:
-            base = self.visit(children[0], address=True)
+            base = self.visit(
+                children[0], address=True, through=through if address else effect
+            )
             if base:
                 # A field address in an indexed slot borrows the array,
                 # even when the slot is accessed through a temporary.
@@ -504,8 +582,16 @@ class _Body:
                 self.access(base, e, write)
             return None
         if kind == K.ARRAY_SUBSCRIPT_EXPR:
-            ref = self.visit(children[0])
+            ref = self.visit(children[0], through=effect)
             self.visit(children[1])
+            if (
+                self.analysis.local
+                and through
+                and ref
+                and e.type.get_canonical().kind == T.POINTER
+                and (index := integer_constant(children[1])) is not None
+            ):
+                self.use_entry(ref, index, through, e)
             if address and ref and e.type.get_canonical().kind != T.POINTER:
                 return _Ref(ref.path, True)
             self.access(ref, e, write)
@@ -515,10 +601,15 @@ class _Body:
             x = unwrap(children[0])
             if op == "&" and x.kind == K.ARRAY_SUBSCRIPT_EXPR:
                 arr, idx = x.get_children()
-                ref = self.visit(arr)
+                ref = self.visit(arr, through=through)
                 self.visit(idx)
                 return _Ref(ref.path, True) if ref else None
-            ref = self.visit(x, op in ("++", "--"), address=op == "&")
+            ref = self.visit(
+                x,
+                op in ("++", "--"),
+                address=op == "&",
+                through=effect if op == "*" else "",
+            )
             if op == "&":
                 if ref:
                     return _Ref(ref.path, ref.shifted, True)
@@ -532,13 +623,15 @@ class _Body:
             op = operator(e)
             left, right = children
             mut = op == "=" or kind == K.COMPOUND_ASSIGNMENT_OPERATOR
-            a = self.visit(left, mut)
+            a = self.visit(left, mut, through=through if op in ("+", "-") else "")
             b = self.visit(right)
             if op == "=" and a:
                 self.assign(a.path, b, e)
                 if self.fresh(right):
                     self.owned(a.path)
                 return a
+            if op == "=" and self.analysis.local:
+                self.save_entry(unwrap(left), b, e)
             if op in ("+=", "-=") and a:
                 self.move(a, e)
                 return a
@@ -552,7 +645,7 @@ class _Body:
             self.access(b, e)
             return None
         if kind == K.RETURN_STMT and children:
-            ref = self.visit(children[0])
+            ref = self.visit(children[0], through="return")
             if ref:
                 self.access(ref, e)
                 orig = self.origin(ref)
@@ -571,9 +664,11 @@ class _Body:
             cond, yes, no = children
             self.visit(cond)
             alias, active = self.alias.copy(), self.active.copy()
+            entries = self.entries.copy()
             positions = self.positions.copy()
             self.visit(yes)
             self.alias, self.active = alias, active
+            self.entries = entries
             then_positions, self.positions = self.positions, positions
             self.visit(no)
             # Either branch can supply the address used on the next iteration.

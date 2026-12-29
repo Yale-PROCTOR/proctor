@@ -25,6 +25,10 @@ r->data[r->next++] = byte;
 
 For local cursors, replace a position like `p = data + k` with an index
 initialized to `k`, or shorten the lifetime of the conflicting access.
+If a pointer array retains a second path to a mutable buffer, use the
+array entry for all accesses or store an index and look up the buffer
+when needed. Writes must remain visible through every lookup.
+
 Use the original units and preserve backward movement, one-past positions,
 missing positions and sentinels. Keep offsets valid through compaction,
 reallocation, copying and resets. Preserve the order of overlapping reads

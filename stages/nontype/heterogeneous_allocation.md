@@ -6,6 +6,10 @@ sites describe related layouts. Trace how each region is reached, measured,
 copied, resized and released. Different calls to an allocator wrapper may
 have independent layouts.
 
+Follow links and lengths stored at fixed word indices, even when a different
+helper locates the payload. Separate that internal bookkeeping from the
+bytes a consumer observes.
+
 Move hidden metadata into named fields. Give independent arrays separate,
 uniformly typed allocations. For example, given a header followed by samples,
 a constructor might contain the following code.

@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 from clang.cindex import Cursor, CursorKind as K, Type, TypeKind as T
 
-from .project import Evidence, Location, Project, operator, symbol, unwrap
+from .project import (
+    Evidence,
+    Location,
+    Project,
+    integer_constant,
+    operator,
+    symbol,
+    unwrap,
+)
 
 
 @dataclass(frozen=True)
@@ -26,6 +35,7 @@ class _Size:
     name: str | int
     args: tuple[_Size, ...] = ()
     source: str = ""  # declaration of the record or size helper, when known
+    constant: int | None = field(default=None, compare=False)
 
     def __str__(self) -> str:
         if self.args:
@@ -43,18 +53,20 @@ class _Size:
             return _arithmetic(self.name, a.bind(args), b.bind(args))
         return self
 
-    def split_at(self, offset: _Size) -> bool:
+    def boundaries(self) -> Iterator[_Size]:
         # Require room for both regions. A product alone typically allocates
         # an ordinary array, even if later code takes a pointer into it.
-        return (
-            self.name == "+"
-            and offset not in (_ZERO, _UNKNOWN)
-            and any(part == offset or part.split_at(offset) for part in self.args)
-        )
+        if self.name == "+":
+            for part in self.args:
+                yield part
+                yield from part.boundaries()
+
+    def split_at(self, offset: _Size) -> bool:
+        return offset not in (_ZERO, _UNKNOWN) and offset in self.boundaries()
 
 
-_ZERO = _Size("0")
-_ONE = _Size("1")
+_ZERO = _Size("0", constant=0)
+_ONE = _Size("1", constant=1)
 _UNKNOWN = _Size("?")
 
 
@@ -64,13 +76,16 @@ def _arithmetic(op: str, a: _Size, b: _Size) -> _Size:
         return b
     if b == identity:
         return a
-    return _Size(op, (a, b))
+    count = None
+    if a.constant is not None and b.constant is not None:
+        count = a.constant + b.constant if op == "+" else a.constant * b.constant
+    return _Size(op, (a, b), constant=count)
 
 
 def _sizeof(ty: Type) -> _Size:
     canonical = ty.get_canonical()
     decl = canonical.get_declaration().get_usr() if canonical.kind == T.RECORD else ""
-    return _Size(f"sizeof({canonical.spelling})", source=decl)
+    return _Size(f"sizeof({canonical.spelling})", source=decl, constant=ty.get_size())
 
 
 def _byte_count(p: Type, count: _Size) -> _Size:
@@ -78,6 +93,14 @@ def _byte_count(p: Type, count: _Size) -> _Size:
     if elem.kind in (T.VOID, T.CHAR_U, T.CHAR_S, T.UCHAR, T.SCHAR):
         return count
     return _arithmetic("*", _sizeof(elem), count)
+
+
+@dataclass(frozen=True)
+class _Word:
+    start: int
+    end: int
+    pointer: bool
+    evidence: Evidence
 
 
 @dataclass(eq=False)
@@ -90,11 +113,21 @@ class _Allocation:
     preceding: dict[_Size, set[Location]] = field(
         default_factory=lambda: defaultdict(set)
     )
+    words: set[_Word] = field(default_factory=set)
+    payloads: set[tuple[int, Location]] = field(default_factory=set)
+
+
+@dataclass(eq=False)
+class _Slot:
+    """A fixed offset in a pointer table, possibly read in a different helper."""
+
+    stores: set[_Allocation] = field(default_factory=set)
+    payloads: set[tuple[int, Location]] = field(default_factory=set)
 
 
 @dataclass(frozen=True)
 class _Pointer:
-    origin: _Allocation | int  # allocated object or pointer parameter
+    origin: _Allocation | int | _Slot
     offset: _Size = _ZERO
 
 
@@ -114,6 +147,12 @@ class _Summary:
     sizes: set[str] = field(default_factory=set)
     preceding: dict[int, set[Location]] = field(
         default_factory=lambda: defaultdict(set)
+    )
+    payloads: dict[int, set[tuple[int, Location]]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
+    slots: dict[tuple[_Allocation | int, int], _Slot] = field(
+        default_factory=lambda: defaultdict(_Slot)
     )
 
 
@@ -149,8 +188,13 @@ class _Flow:
             if isinstance(ptr.origin, int):
                 if ptr.offset == _ZERO:
                     self.summary.preceding[ptr.origin].update(locations)
-            elif ptr.offset != _ZERO:
+            elif isinstance(ptr.origin, _Allocation) and ptr.offset != _ZERO:
                 ptr.origin.preceding[ptr.offset].update(locations)
+
+    def payloads(self, origin: _Allocation | int | _Slot) -> set[tuple[int, Location]]:
+        if isinstance(origin, int):
+            return self.summary.payloads[origin]
+        return origin.payloads
 
     def call(self, node: Cursor) -> _Value:
         args = [self.eval(arg) for arg in node.get_arguments()]
@@ -176,6 +220,19 @@ class _Flow:
         for index, locations in summary.preceding.items():
             if index < len(args):
                 self.before(args[index], locations)
+        for index, payloads in summary.payloads.items():
+            if index < len(args):
+                for ptr in args[index].pointers:
+                    if ptr.offset == _ZERO:
+                        self.payloads(ptr.origin).update(payloads)
+        for (param, offset), source in summary.slots.items():
+            if not isinstance(param, int) or param >= len(args):
+                continue
+            for ptr in args[param].pointers:
+                if ptr.offset == _ZERO and not isinstance(ptr.origin, _Slot):
+                    slot = self.summary.slots[ptr.origin, offset]
+                    slot.stores.update(source.stores)
+                    slot.payloads.update(source.payloads)
         # Retain the identity of a size helper across its uses, even if
         # different branches of that helper return different record sizes.
         if node.type.get_canonical().kind != T.POINTER:
@@ -192,7 +249,9 @@ class _Flow:
                         result.add(
                             _Pointer(arg.origin, _arithmetic("+", arg.offset, step))
                         )
-            elif ptr.offset == _ZERO and not origin.records:
+            elif isinstance(origin, _Slot):
+                continue
+            elif ptr.offset == _ZERO and not origin.records and not origin.words:
                 # A forwarding allocator gives every caller a fresh object.
                 # A constructor's interior views belong to its own allocation.
                 result.add(self.allocate(node, origin.extent.bind(args)))
@@ -206,7 +265,7 @@ class _Flow:
         elem = node.type.get_canonical().get_pointee()
         for ptr in value.pointers:
             block = ptr.origin
-            if isinstance(block, int):
+            if not isinstance(block, _Allocation):
                 continue
             if ptr.offset == _ZERO and elem.kind == T.RECORD:
                 size = _sizeof(elem)
@@ -230,15 +289,65 @@ class _Flow:
             parent = self.eval(next(node.get_children()))
             for ptr in parent.pointers:
                 self.env[ptr, node.spelling] = value
+        elif node.kind == K.ARRAY_SUBSCRIPT_EXPR:
+            self.subscript(node, value)
+            return
         else:
-            self.eval(node)  # An indexed write can touch hidden metadata.
+            self.eval(node)
             return
         self.observe(node, value)
+
+    def subscript(self, node: Cursor, write: _Value | None = None) -> _Value:
+        base, index = node.get_children()
+        value = self.eval(base)
+        index = unwrap(index)
+        if index.kind == K.UNARY_OPERATOR and operator(index) == "-":
+            self.before(value, {self.loc(node)})
+        position = self.eval(index).size.constant
+        if not value.pointers or position is None or position < 0:
+            return _Value()
+        ty = node.type.get_canonical()
+        pointer = ty.kind == T.POINTER
+        width = ty.get_size()
+        if not pointer and not (
+            width > 1 and T.BOOL.value <= ty.kind.value <= T.INT128.value
+        ):
+            return _Value()
+        start = width * position
+        references = set()
+        for ptr in value.pointers:
+            if ptr.offset != _ZERO or isinstance(ptr.origin, _Slot):
+                continue
+            if (
+                write is not None
+                and isinstance(ptr.origin, _Allocation)
+                and ptr.origin.extent.name == "+"
+            ):
+                evidence = Evidence(
+                    self.loc(node), f"Stores {node.type.spelling} at byte {start}"
+                )
+                ptr.origin.words.add(_Word(start, start + width, pointer, evidence))
+            if not pointer:
+                continue
+            slot = self.summary.slots[ptr.origin, start]
+            if write is None:
+                references.add(_Pointer(slot))
+            else:
+                slot.stores.update(
+                    target.origin
+                    for target in write.pointers
+                    if isinstance(target.origin, _Allocation) and target.offset == _ZERO
+                )
+        return _Value(pointers=frozenset(references))
 
     def shift(self, base: Cursor, value: _Value, count: _Size) -> _Value:
         if not value.pointers:
             return _Value()
         size = _byte_count(base.type, count)
+        if size.constant is not None and size.constant > 0:
+            for ptr in value.pointers:
+                if ptr.offset == _ZERO:
+                    self.payloads(ptr.origin).add((size.constant, self.loc(base)))
         return _Value(
             pointers=frozenset(
                 _Pointer(ptr.origin, _arithmetic("+", ptr.offset, size))
@@ -282,19 +391,30 @@ class _Flow:
     def eval(self, node: Cursor) -> _Value:
         node = unwrap(node)
         kind = node.kind
+        if kind == K.INTEGER_LITERAL or (
+            kind == K.DECL_REF_EXPR and node.referenced.kind == K.ENUM_CONSTANT_DECL
+        ):
+            number = integer_constant(node)
+            if number is None:
+                return _Value()
+            return _Value(_Size(str(number), constant=number))
         if kind == K.DECL_REF_EXPR:
             return self.env.get(node.referenced.get_usr(), _Value())
         if kind == K.CALL_EXPR:
             return self.call(node)
-        if kind == K.INTEGER_LITERAL:
-            token = next(node.get_tokens(), None)
-            return _Value(_Size(token.spelling.rstrip("uUlL"))) if token else _Value()
+        if kind == K.ARRAY_SUBSCRIPT_EXPR:
+            return self.subscript(node)
 
         children = list(node.get_children())
         if kind == K.CXX_UNARY_EXPR:
+            count = integer_constant(node)
             if children:
-                return _Value(_sizeof(children[0].type))
-            return _Value(_Size("".join(t.spelling for t in node.get_tokens())))
+                # For sizeof(T[N]), the first child can be T or the bound.
+                size = _sizeof(children[0].type)
+                if size.constant == count:
+                    return _Value(size)
+            text = "".join(t.spelling for t in node.get_tokens())
+            return _Value(_Size(text, constant=count))
         if kind in (K.BINARY_OPERATOR, K.COMPOUND_ASSIGNMENT_OPERATOR):
             return self.binary(node, *children)
         if kind in (K.IF_STMT, K.CONDITIONAL_OPERATOR):
@@ -323,14 +443,6 @@ class _Flow:
             if operand.kind == K.ARRAY_SUBSCRIPT_EXPR:
                 array, index = operand.get_children()
                 return self.shift(array, self.eval(array), self.eval(index).size)
-        if kind == K.ARRAY_SUBSCRIPT_EXPR:
-            base, index = children
-            value = self.eval(base)
-            index = unwrap(index)
-            if index.kind == K.UNARY_OPERATOR and operator(index) == "-":
-                self.before(value, {self.loc(node)})
-            self.eval(index)
-            return _Value()
         if kind == K.RETURN_STMT and children:
             value = self.eval(children[0])
             self.summary.result = _join(self.summary.result, value)
@@ -380,17 +492,24 @@ def analyze_allocations(project: Project) -> list[Finding]:
         for child in fn.get_children():
             if child.kind == K.COMPOUND_STMT:
                 flow.eval(child)
+        # A loop may read an entry filled near the end of the preceding iteration.
+        for slot in flow.summary.slots.values():
+            for block in slot.stores:
+                block.payloads.update(slot.payloads)
         blocks.extend(flow.allocations)
         summaries[symbol(fn)] = flow.summary
 
-    layouts: dict[tuple, _Layout] = {}
+    layouts: dict[tuple[object, ...], _Layout] = {}
+    key: tuple[object, ...]
     for block in blocks:
+        boundaries = {part.constant for part in block.extent.boundaries()}
         for size, record in block.records.items():
             starts = [
                 name for off, name, _, member in block.views if off == size and member
             ]
             if not any(off == size for off, *_ in block.views):
                 continue
+            boundaries.discard(size.constant)
             # The same field can be derived via differently named local
             # variables in different constructors for a single record.
             key = (record, starts[0] if starts else None)
@@ -406,6 +525,7 @@ def analyze_allocations(project: Project) -> list[Finding]:
         for size, payload, loc in block.returned:
             if not block.preceding.get(size):
                 continue
+            boundaries.discard(size.constant)
             # A shared header type or sizing helper is evidence of the
             # same layout. Equal byte counts alone do not establish that.
             key = ("prefix", size, payload, size.source or (loc.file, loc.function))
@@ -417,5 +537,24 @@ def analyze_allocations(project: Project) -> list[Finding]:
             layout.evidence.add(Evidence(loc, f"Returns {payload} after prefix"))
             for access in block.preceding.get(size, ()):
                 layout.evidence.add(Evidence(access, "Access before payload"))
+
+        for count, loc in block.payloads:
+            if count not in boundaries:
+                continue
+            words = [word for word in block.words if word.end <= count]
+            if not any(
+                a.pointer != b.pointer and a.end <= b.start
+                for a in words
+                for b in words
+            ):
+                continue
+            key = ("indexed", block.site)
+            layout = layouts.setdefault(
+                key, _Layout("Indexed pointer and integer metadata before payload")
+            )
+            layout.sites.add(block.site)
+            layout.regions.update([f"{count}-byte prefix", "trailing payload"])
+            layout.evidence.update(word.evidence for word in words)
+            layout.evidence.add(Evidence(loc, f"Payload starts after {count} bytes"))
 
     return [layout.finding() for layout in layouts.values()]

@@ -239,6 +239,93 @@ def test_writing_aliases_and_direct_base_uses(tmp_path: Path) -> None:
     assert all(e.location.line > 0 for f in results for e in f.evidence)
 
 
+def test_pointer_array_retains_buffer_across_direct_writes(tmp_path: Path) -> None:
+    [finding] = positions(
+        tmp_path,
+        """
+        #include <stdlib.h>
+        enum { First, Second };
+        static char *select_byte(char **parts, int first) {
+            if (first) return parts[First];
+            return parts[Second] + 1;
+        }
+        static int fill(unsigned *words, int first) {
+            char **parts = malloc(2 * sizeof *parts);
+            parts[First] = "x";
+            parts[Second] = (char *)words;
+            words[0] = 7;
+            int value = *select_byte(parts, first);
+            free(parts);
+            return value;
+        }
+        int main(void) {
+            unsigned words[4] = {0};
+            return fill(words, 0);
+        }
+        """,
+    )
+    assert finding.family == "local_cursor"
+    assert finding.bindings == ("parts", "words")
+    assert [e.detail for e in finding.evidence] == [
+        "parts[1] retains words",
+        "Write through words",
+        "Access through parts[1]",
+    ]
+
+
+def test_write_through_saved_entry_after_reading_base(tmp_path: Path) -> None:
+    [finding] = positions(
+        tmp_path,
+        """
+        static void update(int **parts) { parts[0][1] = 1; }
+        int main(void) {
+            int values[2] = {0}, *parts[1], *slice = values;
+            int **alias = parts;
+            alias[0] = slice;
+            int old = slice[1];
+            update(parts);
+            return old;
+        }
+        """,
+    )
+    assert finding.bindings == ("parts", "slice", "values")
+    assert any(e.detail == "Write through parts[0]" for e in finding.evidence)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return data[0] + *parts[0];",
+        "int n = *parts[0]; data[0] = 1; return n;",
+        "*parts[0] = 1; return *parts[0];",
+        "data[0] = 1; parts[0] = other; return *parts[0];",
+        "data[0] = 1; char **p = parts; p[0] = other; return *parts[0];",
+        "data[0] = 1; return *parts[1];",
+        "data[0] = 1; return second(parts);",
+        "data = other; data[0] = 1; return *parts[0];",
+        "data[0] = 1; return parts[0] != 0;",
+        "data[0] = 1; return argc > 1 ? argv[1][0] : 0;",
+    ],
+)
+def test_pointer_array_without_overlapping_mutation(tmp_path: Path, body: str) -> None:
+    assert not positions(
+        tmp_path,
+        f"""
+        static int second(char **p) {{ return *p[1]; }}
+        static int run(char *data, int argc, char **argv) {{
+            char other[4] = {{0}}, *parts[2];
+            parts[0] = data;
+            parts[1] = other;
+            {body}
+        }}
+        int main(int argc, char **argv) {{
+            char text[4] = {{0}};
+            return run(text, argc, argv);
+        }}
+        """,
+    )
+
+
 @pytest.mark.parametrize(
     "body",
     [
