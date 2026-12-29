@@ -1,4 +1,4 @@
-"""Find pointer bindings that both borrow fixed storage and own released storage."""
+"""Find pointer bindings that both borrow storage and own released storage."""
 
 from __future__ import annotations
 
@@ -8,7 +8,15 @@ from dataclasses import dataclass
 
 from clang.cindex import Cursor, CursorKind as K, StorageClass, TypeKind as T
 
-from .project import Evidence, Project, operator, symbol, unwrap
+from .project import (
+    ALLOCATORS,
+    Evidence,
+    Project,
+    integer_constant,
+    operator,
+    symbol,
+    unwrap,
+)
 
 
 @dataclass(frozen=True)
@@ -22,7 +30,7 @@ class MixedOwnership:
 _ARRAY = (T.CONSTANTARRAY, T.INCOMPLETEARRAY, T.VARIABLEARRAY)
 _POINTER = (*_ARRAY, T.POINTER)
 _RELEASE = {"free", "realloc", "reallocarray", "__builtin_free", "__builtin_realloc"}
-# Strings name declarations and function results. Cursors distinguish fixed
+# Strings name declarations and function results. Cursors distinguish borrowed
 # addresses and the results of individual calls, including macro expansions.
 type Node = str | Cursor
 type Graph = dict[Node, list[Node]]
@@ -84,12 +92,31 @@ def _name(decl: Cursor) -> str:
     return f"{owner}.{decl.spelling}"
 
 
+def _displacement(node: Cursor) -> int | None:
+    """Only the sign matters. A first field may still belong to an indexed row."""
+    node = unwrap(node)
+    while node.kind == K.MEMBER_REF_EXPR:
+        if node.referenced.get_field_offsetof() > 0:
+            return 1
+        base = next(node.get_children())
+        if base.type.get_canonical().kind == T.POINTER:
+            return 0
+        node = unwrap(base)
+    if node.kind == K.ARRAY_SUBSCRIPT_EXPR:
+        _, index = node.get_children()
+        return integer_constant(index)
+    return 0
+
+
 class _Flow:
     def __init__(self, project: Project):
         self.project = project
         self.params = {symbol(f): list(f.get_arguments()) for f in project.functions}
         self.bindings: dict[str, Cursor] = {}
-        self.fixed: dict[Node, Cursor] = {}
+        self.borrowed: dict[Node, Cursor] = {}
+        self.allocations: set[Node] = set()
+        self.subobjects: dict[Cursor, list[Node]] = {}
+        self.recovered: set[Node] = set()
         self.released: dict[Node, Cursor] = {}
         self.context: dict[Cursor, Cursor] = {}
         self.copies: Graph = defaultdict(list)
@@ -137,7 +164,7 @@ class _Flow:
             if node.referenced.kind == K.FUNCTION_DECL:
                 return []
             self.addresses[node] = self.binding(node.referenced)
-        self.fixed[node] = self.function
+        self.borrowed[node] = self.function
         return [node]
 
     def indirect(self, pointers: list[Node], write: bool) -> list[Node]:
@@ -149,6 +176,22 @@ class _Flow:
                 (self.stores if write else self.loads).add(ptr)
                 slots.append("*" + ptr)
         return slots
+
+    def offset(self, node: Cursor, roots: list[Node], amount: int | None) -> list[Node]:
+        if not roots or amount == 0:
+            return roots
+        if amount is not None and amount < 0:
+            # Moving back may recover the allocation base. Keep this edge
+            # for fixed storage, which is still borrowed at any offset.
+            self.recovered.add(node)
+            for root in roots:
+                self.copies[root].append(node)
+            return [node]
+        # Preserve the base for indirect loads and stores. Only the
+        # selected object's address can introduce a new borrow.
+        self.subobjects[node] = roots
+        self.context[node] = self.function
+        return [*roots, node]
 
     def values(self, node: Cursor, write: bool = False) -> list[Node]:
         node = unwrap(node)
@@ -168,11 +211,22 @@ class _Flow:
         if kind == K.CONDITIONAL_OPERATOR:
             return self.values(children[1]) + self.values(children[2])
         if kind == K.BINARY_OPERATOR:
-            if operator(node) in ("=", ","):
+            op = operator(node)
+            if op in ("=", ","):
                 return self.values(children[1])
+            if op in ("+", "-"):
+                base, index = children
+                if base.type.get_canonical().kind not in _POINTER:
+                    index, base = children
+                amount = integer_constant(index)
+                if op == "-":
+                    amount = -1 if amount is None else -amount
+                return self.offset(node, self.values(base), amount)
             return self.values(children[0]) + self.values(children[1])
         if kind == K.UNARY_OPERATOR and operator(node) == "&":
-            return self.address(children[0])
+            return self.offset(
+                node, self.address(children[0]), _displacement(children[0])
+            )
         if kind == K.ARRAY_SUBSCRIPT_EXPR or (
             kind == K.UNARY_OPERATOR and operator(node) == "*"
         ):
@@ -211,6 +265,8 @@ class _Flow:
         fn = node.referenced
         if not fn or fn.kind != K.FUNCTION_DECL:
             return
+        if fn.spelling in ALLOCATORS:
+            self.allocations.add(node)
         if fn.spelling in _RELEASE:
             for source in self.values(next(node.get_arguments())):
                 self.released.setdefault(source, node)
@@ -330,10 +386,18 @@ class _Flow:
             or decl.semantic_parent.kind == K.TRANSLATION_UNIT
             or decl.storage_class == StorageClass.STATIC
         }
-        forward, fixed_here = _propagate(
-            self.fixed, self.copies, self.returns, self.arguments, shared
+        allocated, _ = _propagate(
+            self.allocations, self.copies, self.returns, self.arguments, shared
         )
-        anchored = _reach(self.fixed, self.copies, self.returns).keys()
+        # Indirect loads and arrays of pointers merge different slots.
+        # One may hold the allocation and another a position within it.
+        bases = {
+            key
+            for key in allocated
+            if isinstance(key, Cursor)
+            or key in self.bindings
+            and self.bindings[key].type.get_canonical().kind == T.POINTER
+        }
         back = _reverse(self.copies)
         args, results = _reverse(self.arguments), _reverse(self.returns)
         backward, released_here = _propagate(
@@ -343,7 +407,18 @@ class _Flow:
             results,
             shared,
         )
-        conflicts = forward.keys() & backward.keys() & (fixed_here | released_here)
+        direct = backward
+        if self.recovered:
+            plain = {k: v for k, v in back.items() if k not in self.recovered}
+            direct, _ = _propagate(self.released, plain, args, results, shared)
+        for node, roots in self.subobjects.items():
+            if node in direct and not bases.isdisjoint(roots):
+                self.borrowed[node] = self.context[node]
+        forward, borrowed_here = _propagate(
+            self.borrowed, self.copies, self.returns, self.arguments, shared
+        )
+        anchored = _reach(self.borrowed, self.copies, self.returns).keys()
+        conflicts = forward.keys() & backward.keys() & (borrowed_here | released_here)
         # A declaration and its copies usually describe one edit. Never
         # combine independent owners just because they call the same helper.
         copies = {
@@ -352,7 +427,7 @@ class _Flow:
             if src in conflicts
         }
         for result, sites in self.returns.items():
-            if result in fixed_here and result in conflicts:
+            if result in borrowed_here and result in conflicts:
                 copies.setdefault(result, []).extend(s for s in sites if s in conflicts)
         aliases = _reverse(copies)
         reports = []
@@ -372,13 +447,16 @@ class _Flow:
                 ):
                     continue
             origin = release = key
-            while origin not in self.fixed:
+            while origin not in self.borrowed:
                 origin = forward[origin]
             assert isinstance(origin, Cursor)
+            subobject = origin in self.subobjects
             evidence = [
                 Evidence(
-                    self.project.location(origin, self.fixed[origin]),
-                    f"Fixed storage {origin.spelling[:80] or 'object'}",
+                    self.project.location(origin, self.borrowed[origin]),
+                    "Address of a subobject in allocated storage"
+                    if subobject
+                    else f"Fixed storage {origin.spelling[:80] or 'object'}",
                 )
             ]
             while release not in self.released:
@@ -413,7 +491,9 @@ class _Flow:
             )
             reports.append(
                 MixedOwnership(
-                    "Fixed storage and ownership of released storage",
+                    "Borrowed subobject and ownership of released storage"
+                    if subobject
+                    else "Fixed storage and ownership of released storage",
                     names,
                     tuple(evidence),
                 )

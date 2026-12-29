@@ -23,6 +23,16 @@ from clang.cindex import (
     TranslationUnitLoadError,
 )
 
+ALLOCATORS = {
+    "malloc",
+    "calloc",
+    "aligned_alloc",
+    "strdup",
+    "strndup",
+    "realloc",
+    "reallocarray",
+}
+
 
 class AnalysisError(Exception):
     """The project could not be analyzed completely."""

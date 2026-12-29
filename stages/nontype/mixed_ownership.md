@@ -1,8 +1,9 @@
 ## Mixed storage ownership
 
-The reported bindings can refer to stack or static storage and can also
-supply a pointer to a release or resize. The evidence can describe different
-paths or different uses of one variable. The original cleanup may be valid.
+The reported bindings can borrow stack or static storage, or part of an
+allocation, and can also supply a pointer to a release or resize. The evidence
+can describe different paths or different uses of one variable. The original
+cleanup may be valid.
 
 Keep an allocation's owner separate from the borrowed pointer used for
 common work. For example, with a scratch array and a larger heap fallback,
@@ -32,7 +33,8 @@ allocation separate. Select the active view at use sites. On growth,
 preserve existing bytes and update only the owner. Keep all cleanup paths
 and the original allocation and fallback policy.
 
-Avoid building a separate list of owners while another collection keeps
-pointers into those objects. If callers never observe the original address
-or updates through other aliases, store the value inline. Otherwise use
-one owning collection and stable indices for secondary lookups.
+Moving an array to the heap still leaves `&items[i]` and `&items[i].value`
+as borrows. If each slot takes ownership, give it a separate allocation.
+Store values inline when callers never observe the original address or
+updates through other aliases. Avoid a second list of owners behind a
+collection of pointers. Use stable indices for secondary lookups.

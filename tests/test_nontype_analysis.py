@@ -556,6 +556,103 @@ def test_shared_field_and_call_result(tmp_path: Path) -> None:
     assert "Cache.value" in finding.bindings
 
 
+@pytest.mark.parametrize(
+    "address",
+    [
+        "&rows[i]",
+        "&rows[i].value",
+        "&rows[1].first",
+        "&rows->value",
+        "rows + 1",
+        "rows + i",
+        "i + rows",
+    ],
+)
+def test_released_slot_borrows_an_allocated_subobject(
+    tmp_path: Path, address: str
+) -> None:
+    cc = database(
+        tmp_path,
+        src="""
+        #include <stdlib.h>
+        struct Row { int first, value; };
+        struct Slot { void *data; };
+        void save(struct Slot *slot, void *p) { slot->data = p; }
+        void *reserve(void) { return calloc(4, sizeof(struct Row)); }
+        int main(void) {
+            struct Row *rows = reserve();
+            struct Slot s;
+            for (int i = 0; i < 4; ++i) save(&s, ADDRESS);
+            free(rows);
+            save(&s, malloc(sizeof(int)));
+            free(s.data);
+        }
+        """.replace("ADDRESS", address),
+    )
+    [finding] = analyze(tmp_path, cc)
+    assert finding.family == "mixed_ownership"
+    assert finding.bindings == ("Slot.data", "save.p")
+    assert "subobject" in finding.evidence[0].detail
+    assert "Slot.data passed to free" in finding.evidence[-1].detail
+
+
+def test_allocation_base_and_independent_element_owners(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        src="""
+        #include <stdlib.h>
+        struct Row { int first; int *data; };
+        void release(void *p) { free(p); }
+        void observe(void *p);
+        int main(void) {
+            struct Row *rows = malloc(4 * sizeof(*rows));
+            for (int i = 0; i < 4; ++i) {
+                rows[i].data = malloc(sizeof(int));
+                observe(&rows[i]);
+                release(rows[i].data);
+            }
+            enum { START = 0 };
+            release((void *)&rows[START].first);
+            int *p = malloc(sizeof(int));
+            release((char *)&p[1 - 1]);
+            char *bytes = malloc(32);
+            release(bytes + START);
+            char *parts[2];
+            parts[0] = malloc(16);
+            parts[1] = parts[0] + 8;
+            observe(parts[1]);
+            release(parts[0]);
+        }
+        """,
+    )
+    assert analyze(tmp_path, cc, families=("mixed_ownership",)) == []
+
+
+def test_recovering_base_only_restores_ownership_for_allocations(
+    tmp_path: Path,
+) -> None:
+    cc = database(
+        tmp_path,
+        src="""
+        #include <stdlib.h>
+        int main(int argc, char **argv) {
+            int offset = argc % 4;
+            char *bytes = malloc(16);
+            char *view = &bytes[offset];
+            char *base = view - offset;
+            free(base);
+            char local[16];
+            char *p = argc > 1 ? malloc(16) : local;
+            char *tail = p + 2;
+            if (argc > 1) free(tail - 2);
+        }
+        """,
+    )
+    [finding] = analyze(tmp_path, cc, families=("mixed_ownership",))
+    assert finding.bindings == ("main.p", "main.tail")
+    assert finding.evidence[0].detail == "Fixed storage local"
+
+
 def test_only_free_the_value_read_from_an_address(tmp_path: Path) -> None:
     cc = database(
         tmp_path,

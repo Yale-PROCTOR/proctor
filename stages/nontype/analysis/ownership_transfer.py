@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from clang.cindex import Cursor, CursorKind as K, TypeKind as T
 
-from .project import Evidence, Project, operator, symbol, unwrap
+from .project import ALLOCATORS, Evidence, Project, operator, symbol, unwrap
 
 
 @dataclass(frozen=True)
@@ -24,15 +24,6 @@ class OwnershipTransfer:
 type Values = dict[Cursor, str]
 type Environment = dict[Cursor, Values]
 
-_FRESH = {
-    "malloc",
-    "calloc",
-    "aligned_alloc",
-    "strdup",
-    "strndup",
-    "realloc",
-    "reallocarray",
-}
 _VIEW = {"getenv", "strchr", "strrchr", "strstr", "memchr", "getpwuid", "getpwnam"}
 _RELEASE = {"free", "realloc", "reallocarray", "__builtin_free", "__builtin_realloc"}
 
@@ -152,7 +143,7 @@ class _Body:
             self.uses["release"].append((node, sources[0]))
             if name in ("free", "__builtin_free"):
                 self.detach(args[0], owner_freed=True)
-        if name in _FRESH or (
+        if name in ALLOCATORS or (
             name == "getcwd" and args and unwrap(args[0]).kind == K.INTEGER_LITERAL
         ):
             return {node: "fresh"}
