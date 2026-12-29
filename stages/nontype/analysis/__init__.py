@@ -14,6 +14,10 @@ from .heterogeneous_allocation import (
     Finding as HeterogeneousAllocation,
     analyze_allocations,
 )
+from .incompatible_function_pointers import (
+    IncompatibleFunctionPointers,
+    analyze_incompatible_function_pointers,
+)
 from .integer_to_pointer import IntegerToPointer, analyze_integer_to_pointer
 from .interior import LOCAL, STORED, InteriorPointer, analyze_interiors
 from .mixed_ownership import MixedOwnership, analyze_mixed_ownership
@@ -28,6 +32,7 @@ __all__ = [
     "EscapingGlobalBorrow",
     "FAMILIES",
     "Finding",
+    "IncompatibleFunctionPointers",
     "IntegerToPointer",
     "InteriorPointer",
     "MixedOwnership",
@@ -47,6 +52,7 @@ type Finding = (
     | ConflictingPointerArguments
     | IntegerToPointer
     | Variadic
+    | IncompatibleFunctionPointers
 )
 FAMILIES = (
     HeterogeneousAllocation.family,
@@ -59,6 +65,7 @@ FAMILIES = (
     ConflictingPointerArguments.family,
     IntegerToPointer.family,
     Variadic.family,
+    IncompatibleFunctionPointers.family,
 )
 
 
@@ -90,4 +97,6 @@ def analyze(
         findings.extend(analyze_integer_to_pointer(source))
     if Variadic.family in families:
         findings.extend(analyze_variadic(source))
+    if IncompatibleFunctionPointers.family in families:
+        findings.extend(analyze_incompatible_function_pointers(source))
     return findings
