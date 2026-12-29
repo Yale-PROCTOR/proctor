@@ -788,9 +788,18 @@ class _Body:
         if kind in _LOOP and self.analysis.local:
             self.loop = outer
             self.carry_cursors(start, incoming)
-            for row in self.active.values():
-                if row.start < start < row.end:
-                    row.end = self.time
+            for path, prev in incoming.items():
+                if prev.end <= start:
+                    continue
+                row = self.active.get(path)
+                if row is prev:
+                    prev.end = self.time
+                elif row and row.move:
+                    # A saved position can advance the incoming cursor.
+                    # Its old value is live only through its last actual use.
+                    base = self.origin(_Ref(path)).path
+                    if prev in self.groups[base]:
+                        prev.move = row.move
         return None
 
 

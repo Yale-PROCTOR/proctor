@@ -214,7 +214,7 @@ def invoke(tmp_path: Path, case: str, **config: object) -> StageOutput:
     for name, contents in {
         "main.c": "int main(void) {return 0;}",
         "tests/aux.c": "int main(void) {return 0;}",
-        "old.h": "/* old */",
+        "old.h": "/* old\fheader */",
         "test_vectors/case.json": "{}",
         "test_vectors/driver.c": "original",
         "CMakeLists.txt": "project(test C)",
@@ -300,6 +300,7 @@ def test_validates_and_publishes_only_c_edits(tmp_path: Path, case: str) -> None
     assert not (project / "opencode.json").exists()
     patch = (tmp_path / "logs/selected.diff").read_text()
     assert "new.h" in patch and "old.h" in patch and "test_vectors" not in patch
+    assert "-/* old\fheader */\n\\ No newline at end of file\n" in patch
     assert "tests/aux.c" in patch
 
 

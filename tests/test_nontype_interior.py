@@ -524,6 +524,32 @@ def test_no_carried_link_into_unchanged_or_reset_pointer_table(
     )
 
 
+def test_cursor_advanced_by_copying_a_search_position(tmp_path: Path) -> None:
+    [finding] = positions(
+        tmp_path,
+        """
+        #include <string.h>
+        int main(void) {
+            char buf[4] = {0};
+            char *p = buf;
+            buf[0] = 'x';
+            char *end = buf + 4;
+            while (p != end) {
+                char *next = memchr(p, 'x', end - p);
+                if (next) ++next;
+                else next = end;
+                p = next;
+            }
+        }
+        """,
+    )
+    assert finding.bindings == ("buf", "p")
+    assert [e.detail for e in finding.evidence] == [
+        "p derived from buf",
+        "Write through buf",
+    ]
+
+
 def test_nullable_previous_position_and_pointer_array(tmp_path: Path) -> None:
     [finding] = positions(
         tmp_path,
@@ -583,6 +609,14 @@ def test_no_carried_conflict_after_last_use_or_reset(tmp_path: Path, body: str) 
         "char *p = s+2; if (argc) *p = 1; else { s[0] = 2; p=s+3; } return *p;",
         "char *p = s; char *q = s; *p = 1; return *q;",
         "char *p = select_field(s); update(t); return *p;",
+        "update(s); char *p = s; "
+        "for (int i=0; i<2; i++) { char *next = p+1; argc += *p; p = next; } return argc;",
+        "char *p = s; update(s); "
+        "for (int i=0; i<2; i++) { argc += *p; p = t+1; } return argc;",
+        "char *p = s; update(s); "
+        "for (int i=0; i<2; i++) { argc += *p; p = s+1; p = s; } return argc;",
+        "char *p = s; "
+        "for (int i=0; i<2; i++) { argc += *p; update(s); p = s+1; } return argc;",
     ],
 )
 def test_read_only_separate_lifetimes_and_unrelated_storage(

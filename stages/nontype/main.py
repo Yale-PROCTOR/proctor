@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import io
 import json
 import shutil
 import tarfile
@@ -127,9 +128,11 @@ def changes(before: dict[Path, str], after: dict[Path, str], log: Path) -> list[
     )
     with log.open("w", encoding="utf-8") as out:
         for path in changed:
+            # Unified diffs count LF only. C sources can contain form feeds
+            # between declarations and CRLF endings that must stay intact.
             for line in difflib.unified_diff(
-                before.get(path, "").splitlines(keepends=True),
-                after.get(path, "").splitlines(keepends=True),
+                io.StringIO(before.get(path, "")).readlines(),
+                io.StringIO(after.get(path, "")).readlines(),
                 f"a/{path}" if path in before else "/dev/null",
                 f"b/{path}" if path in after else "/dev/null",
             ):
