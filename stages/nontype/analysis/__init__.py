@@ -2,6 +2,10 @@
 
 from pathlib import Path
 
+from .conflicting_pointer_arguments import (
+    ConflictingPointerArguments,
+    analyze_conflicting_pointer_arguments,
+)
 from .escaping_global_borrows import (
     EscapingGlobalBorrow,
     analyze_escaping_global_borrows,
@@ -18,6 +22,7 @@ from .shared_nodes import SharedNodes, analyze_shared_nodes
 
 __all__ = [
     "AnalysisError",
+    "ConflictingPointerArguments",
     "EscapingGlobalBorrow",
     "FAMILIES",
     "Finding",
@@ -35,6 +40,7 @@ type Finding = (
     | InteriorPointer
     | SharedNodes
     | EscapingGlobalBorrow
+    | ConflictingPointerArguments
 )
 FAMILIES = (
     HeterogeneousAllocation.family,
@@ -44,6 +50,7 @@ FAMILIES = (
     LOCAL,
     SharedNodes.family,
     EscapingGlobalBorrow.family,
+    ConflictingPointerArguments.family,
 )
 
 
@@ -69,4 +76,6 @@ def analyze(
         findings.extend(analyze_shared_nodes(source))
     if EscapingGlobalBorrow.family in families:
         findings.extend(analyze_escaping_global_borrows(source))
+    if ConflictingPointerArguments.family in families:
+        findings.extend(analyze_conflicting_pointer_arguments(source))
     return findings
