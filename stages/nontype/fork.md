@@ -1,7 +1,9 @@
 ## Fork-based process creation
 
 Each finding marks a call to `fork` or `vfork`. Trace both continuations
-through helpers, including work done by both processes before they branch.
+through helpers. When both processes reach the same write after a
+successful `fork`, it runs twice. Preserve the number and order of
+observable effects, even when a repeated effect looks accidental.
 Identify what the child runs, what it inherits and how the parent
 communicates with it and observes its termination.
 
