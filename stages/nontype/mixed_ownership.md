@@ -31,3 +31,8 @@ For persistent storage, keep the fixed fallback and the optional owned
 allocation separate. Select the active view at use sites. On growth,
 preserve existing bytes and update only the owner. Keep all cleanup paths
 and the original allocation and fallback policy.
+
+Avoid building a separate list of owners while another collection keeps
+pointers into those objects. If callers never observe the original address
+or updates through other aliases, store the value inline. Otherwise use
+one owning collection and stable indices for secondary lookups.

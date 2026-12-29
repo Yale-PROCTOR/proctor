@@ -5,6 +5,12 @@ of stored links or independently advanced endpoints of one chain. Evidence
 can include writes to the same record type elsewhere. Check which nodes
 actually share identity and which links own them.
 
+A retained field address can also conflict with transferring its enclosing
+object, even for a read-only field. Trace both the stored address and the
+owner through insertion and cleanup. Store the value inline only if its
+identity and updates through other aliases are unobservable. Otherwise
+keep one owner and look up the field by a stable index when needed.
+
 Prefer one owner for the nodes and stable indices for links, roots and
 secondary indexes. For example, two links can refer to the same child.
 

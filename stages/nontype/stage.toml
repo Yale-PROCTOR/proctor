@@ -1,5 +1,5 @@
 id = "nontype"
-version = "0.9.0"
+version = "0.9.1"
 description = "Analyze and restructure C pointer relationships before C2Rust, using one session and the supplied C tests."
 exec = ["uv", "run", "--project", "../..", "python3", "main.py"]
 

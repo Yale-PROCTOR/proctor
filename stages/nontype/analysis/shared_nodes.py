@@ -1,4 +1,4 @@
-"""Track persistent sharing between field-sensitive paths to mutable records."""
+"""Track retained paths to records and borrows into transferred records."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from copy import copy
 from dataclasses import dataclass, field, replace
 from itertools import zip_longest
 
-from clang.cindex import Cursor, CursorKind as K, TypeKind as T
+from clang.cindex import Cursor, CursorKind as K, StorageClass, TypeKind as T
 
 from .project import Evidence, Project, operator, symbol, unwrap
 
@@ -27,6 +27,7 @@ _ARRAY = {T.CONSTANTARRAY, T.INCOMPLETEARRAY, T.VARIABLEARRAY}
 _LOOP = {K.DO_STMT, K.WHILE_STMT, K.FOR_STMT}
 _RESULT = -1
 _MAX_PATHS = 4
+_ALLOCATORS = {"malloc", "calloc", "aligned_alloc", "realloc", "reallocarray"}
 
 
 def _record(e: Cursor) -> str | None:
@@ -57,6 +58,7 @@ class _Node:
     record: str
     path: Path | None = None
     address: Slot | None = None
+    allocation: Cursor | None = None
 
 
 @dataclass(frozen=True)
@@ -74,6 +76,7 @@ class _Summary:
     releases: set[int] = field(default_factory=set)
     writes: set[int] = field(default_factory=set)
     indices: dict[str, int] = field(default_factory=dict)
+    allocates: bool = False
 
     def effects(self) -> Hashable:
         # Even clearing an absent field matters when a caller has set it.
@@ -81,6 +84,7 @@ class _Summary:
             tuple(self.stores.items()),
             frozenset(self.returns),
             frozenset(self.releases),
+            self.allocates,
         )
 
 
@@ -88,6 +92,8 @@ def _name(slot: Slot) -> str:
     owner, label = slot
     if isinstance(label, Cursor):
         return label.spelling
+    if label == "*":
+        return "*" + owner.name
     return owner.name + label.partition("@")[0]
 
 
@@ -96,6 +102,13 @@ def _extend(owner: _Node, label: str) -> Path | None:
         return None
     index, steps = owner.path
     return index, (*steps, label)
+
+
+def _address(slot: Slot) -> _Node:
+    owner, key = slot
+    # Keep &obj->field distinct from the value read out of obj->field.
+    path = _extend(owner, "&" + key) if owner and key.startswith(".") else None
+    return _Node("&" + _name(slot), "", path, address=slot)
 
 
 def _path(fields: dict[Slot, _Link], start: _Node, end: _Node) -> list[Slot] | None:
@@ -167,7 +180,11 @@ class _Analysis:
     def add(self, record: str, result: SharedNodes, *, direct: bool = True) -> None:
         # Variable-index accesses to the same collection can expose many
         # instances of the same retained relationship.
-        roles = {s.partition("[")[0] for s in result.bindings}
+        if result.kind == "retained_field":
+            # Separate fields can be borrowed across the same owner transfer.
+            roles = {re.sub(r"\[[^]]*\]", "[]", " ".join(result.bindings))}
+        else:
+            roles = {s.partition("[")[0] for s in result.bindings}
         groups = self.groups[record, result.kind]
         for group in groups:
             if group.roles & roles:
@@ -303,6 +320,7 @@ class _Body:
         self.links[slot] = _Link(val, e, True)
 
     def returning(self, val: _Node) -> None:
+        self.summary.allocates = val.allocation is not None
         if val.path:
             index, steps = val.path
             # A return of a detached subtree or an element popped from a
@@ -322,6 +340,10 @@ class _Body:
     def release(self, val: _Node, e: Cursor) -> None:
         self.mutate(val, e)
         self.forget_fields(val)
+        if val.allocation:
+            for slot, edge in list(self.links.items()):
+                if edge.target.address and edge.target.address[0] is val:
+                    del self.links[slot]
         if val.path and not val.path[1]:
             self.summary.releases.add(val.path[0])
 
@@ -397,7 +419,53 @@ class _Body:
         )
         self.analysis.shared.append((target.record, None if at else self.fn, result))
 
-    def check(self, returned: _Node | None = None) -> None:
+    def retained_fields(
+        self, roots: set[_Node], returned: _Node | None, at: Cursor | None
+    ) -> None:
+        def retained(slot: Slot) -> bool:
+            owner, key = slot
+            if not owner:
+                return (
+                    key.semantic_parent.kind == K.TRANSLATION_UNIT
+                    or key.storage_class == StorageClass.STATIC
+                )
+            return any(_path(self.links, r, owner) is not None for r in roots)
+
+        # store() reinserts each slot in write order. Walk backwards so a
+        # borrow made through an already placed owner is not a move conflict.
+        transfers = {}
+        if returned and at and returned.allocation:
+            transfers[returned] = "return", at
+        for dst, link in reversed(self.links.items()):
+            if not link.stored:
+                continue
+            target = link.target
+            if target.allocation and target.record and retained(dst):
+                # Writing through an output pointer can transfer ownership.
+                # It still does not count as a second incoming node link.
+                transfers[target] = _name(dst), link.at
+            if not target.address:
+                continue
+            obj, _ = target.address
+            if obj not in transfers or dst[0] is obj or not retained(dst):
+                continue
+            transfer, site = transfers[obj]
+            member = _name(target.address)
+            self.analysis.add(
+                obj.record,
+                SharedNodes(
+                    "retained_field",
+                    "Stored field address outlives transfer of its enclosing object",
+                    (member, _name(dst), transfer),
+                    (
+                        self.evidence(obj.allocation, f"Allocate {obj.name}"),
+                        self.evidence(link.at, f"{_name(dst)} retains &{member}"),
+                        self.evidence(site, f"Transfer {obj.name} through {transfer}"),
+                    ),
+                ),
+            )
+
+    def check(self, returned: _Node | None = None, at: Cursor | None = None) -> None:
         # Resolve shape only after the ordered overwrites. A rotation can
         # temporarily expose two paths to a middle subtree between stores.
         incoming: dict[_Node, list[Slot]] = defaultdict(list)
@@ -435,6 +503,7 @@ class _Body:
         # object. Require an observed use before treating that as sharing.
         if returned and returned.path not in self.replaced:
             roots.add(returned)
+        self.retained_fields(roots, returned, at)
         for target, slots in incoming.items():
             if len(slots) < 2 or target in positions:
                 continue
@@ -492,6 +561,10 @@ class _Body:
                 self.mutate(val, e)
         record = _record(e)
         result = _Node(f"{e.spelling}()", record) if record is not None else None
+        if result and (
+            (fn and fn.spelling in _ALLOCATORS) or (summary and summary.allocates)
+        ):
+            result.allocation = e
 
         def bind(label: str) -> str:
             # Distinguish lookups through the same helper at two indices.
@@ -515,6 +588,9 @@ class _Body:
             for label in tail:
                 if val is None:
                     break
+                if label.startswith("&."):
+                    val = _address((val, label[1:]))
+                    continue
                 val = self.load(
                     self.follow(val, bind(label)), e, "", position=label.startswith("[")
                 )
@@ -532,9 +608,11 @@ class _Body:
                 owner = resolve((index, tail[:-1]))
                 if owner:
                     self.store(self.follow(owner, bind(tail[-1])), val, e)
-            if record is not None and len(summary.returns) == 1:
+            if len(summary.returns) == 1 and (
+                record is not None or e.type.get_canonical().kind == T.POINTER
+            ):
                 result = resolve(next(iter(summary.returns)))
-                if result and not result.record:
+                if result and record and not result.record:
                     result.record = record
         return result
 
@@ -598,6 +676,11 @@ class _Body:
             return
         owner, key = dst
         record = _record(target)
+        if record is None and target.type.get_canonical().kind == T.POINTER:
+            # Scalar pointers can carry a field address or a formal argument
+            # through a helper. Keep clears, without inventing scalar nodes.
+            self.store(dst, val if val and (val.address or val.path) else None, e)
+            return
         if record is not None and target.type.get_canonical().kind == T.POINTER:
             if val is not None and not val.record:
                 val.record = record
@@ -638,6 +721,15 @@ class _Body:
             ):
                 return self.visit(next(e.get_children()))
             rec = _record(e)
+            if (
+                rec is None
+                and kind == K.DECL_REF_EXPR
+                and e.type.get_canonical().kind == T.POINTER
+            ):
+                if e.referenced in self.params:
+                    rec = ""
+                elif link := self.links.get((None, e.referenced)):
+                    return link.target
             if rec is not None:
                 slot = self.slot(e)
                 if slot:
@@ -663,10 +755,19 @@ class _Body:
             arg = unwrap(children[0])
             if op == "&" and arg.kind == K.ARRAY_SUBSCRIPT_EXPR:
                 return self.position(self.slot(arg), e)
-            if op == "&" and arg.type.get_canonical().kind == T.POINTER:
+            if op == "&" and (
+                arg.type.get_canonical().kind == T.POINTER
+                or arg.kind == K.MEMBER_REF_EXPR
+            ):
                 address = self.slot(arg)
                 if address:
-                    return _Node("&" + _name(address), "", address=address)
+                    if rec := _record(arg):
+                        # Embedded records remain nodes in the original graph.
+                        if arg.type.get_canonical().kind != T.POINTER:
+                            val = self.load(address, arg, rec)
+                            val.address = address
+                            return val
+                    return _address(address)
             if op in ("++", "--"):
                 slot = self.slot(arg)
                 if slot:
@@ -702,7 +803,7 @@ class _Body:
             for b, value in [(self, val), *(others or ())]:
                 if value:
                     b.returning(value)
-                b.check(value)
+                b.check(value, e)
             return None
         if kind == K.CONDITIONAL_OPERATOR:
             if others is not None and _record(e) is not None:

@@ -268,6 +268,154 @@ def test_secondary_index_via_output_parameter_and_erased_store(tmp_path: Path) -
     ] == json.loads(json.dumps([asdict(result)]))
 
 
+def test_retained_field_and_output_owner_in_a_shared_header(tmp_path: Path) -> None:
+    (tmp_path / "cache.h").write_text("""
+        #include <stdlib.h>
+        typedef struct Item { int id; struct Item *next; } Item;
+        typedef struct { const void *view; } Slot;
+        typedef struct { Slot *slots; } Cache;
+        int install(Cache *, const void *);
+        static inline void add(Cache *cache, Item **head) {
+            Item *item = malloc(sizeof *item);
+            if (!item) return;
+            item->id = 7;
+            if (!install(cache, &item->id)) { free(item); return; }
+            item->next = *head;
+            *head = item;
+        }
+    """)
+    cc = database(
+        tmp_path,
+        library="""
+        #include "cache.h"
+        Slot *lookup(Cache *c) { return &c->slots[0]; }
+        int install(Cache *c, const void *v) { lookup(c)->view = v; return 1; }
+        void other(Cache *c, Item **list) { add(c, list); }
+        """,
+        client="""
+        #include "cache.h"
+        void other(Cache *, Item **);
+        int main(void) {
+            Slot slots[1] = {0}; Cache c = {slots}; Item *list = NULL;
+            add(&c, &list);
+            other(&c, &list);
+        }
+        """,
+    )
+    [result] = analyze(tmp_path, cc, families=("shared_nodes",))
+    assert result.kind == "retained_field"
+    assert result.bindings == ("item.id", "cache.slots[0].view", "*head")
+    assert {e.location.file for e in result.evidence} == {"cache.h"}
+    assert [e.location.line for e in result.evidence] == [8, 11, 13]
+
+
+@pytest.mark.parametrize(
+    "capture",
+    [
+        "int *alias = &node->value; hold(c, alias);",
+        "hold(c, field(node));",
+        "store(c, node);",
+        "if (flag) c->view = &node->value;",
+    ],
+)
+def test_borrow_into_returned_allocation(tmp_path: Path, capture: str) -> None:
+    [result] = shapes(
+        tmp_path,
+        "Cache cache; Node *owner = make(&cache, n);",
+        """
+        typedef struct { const int *view; } Cache;
+        void hold(Cache *c, const int *i) { c->view = i; }
+        int *field(Node *p) { return &p->value; }
+        void store(Cache *c, Node *p) { c->view = &p->value; }
+        Node *make(Cache *c, int flag) {
+            Node *node = fresh();
+        """
+        + capture
+        + """
+            return node;
+        }
+        """,
+    )
+    assert result.kind == "retained_field"
+    assert result.bindings == ("node.value", "c.view", "return")
+
+
+def test_borrow_and_owner_retained_by_distinct_records(tmp_path: Path) -> None:
+    [result] = shapes(
+        tmp_path,
+        "Cache cache; init(&cache, a);",
+        """
+        typedef struct { int *view; } Cache;
+        void init(Cache *c, Node *list) {
+            Node *node = fresh();
+            c->view = &node->value;
+            list->left = node;
+        }
+        """,
+    )
+    assert result.kind == "retained_field"
+    assert result.bindings == ("node.value", "c.view", "list.left")
+
+
+def test_separate_fields_retained_across_the_same_transfer(tmp_path: Path) -> None:
+    results = shapes(
+        tmp_path,
+        "Views v; Pair *p = make(&v);",
+        """
+        typedef struct { int key; Node data; } Pair;
+        typedef struct { const int *key; const Node *data; } Views;
+        Pair *make(Views *v) {
+            Pair *p = calloc(1, sizeof *p);
+            v->key = &p->key;
+            v->data = &p->data;
+            return p;
+        }
+        """,
+    )
+    assert [r.bindings for r in results] == [
+        ("p.key", "v.key", "return"),
+        ("p.data", "v.data", "return"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        "c->view = &p->value; *out = p;",
+        "c->view = &items[0].value; *out = items;",
+        "read_value(&node->value); *out = node;",
+        "Cache local; local.view = &node->value; *out = node;",
+        "c->view = &node->value; *out = fresh();",
+        "*out = node; c->view = &(*out)->value;",
+        "if (flag) c->view = &node->value; else *out = node;",
+        "c->view = &node->value; clear(c); *out = node;",
+        "c->view = &node->value; *out = node; c->view = &p->value;",
+        "c->view = &node->value; *out = node; *out = NULL;",
+        "c->view = &node->value; *out = node; *out = fresh();",
+        "c->view = &node->value; *out = node; free(node);",
+    ],
+)
+def test_no_surviving_borrow_across_owner_transfer(
+    tmp_path: Path, actions: str
+) -> None:
+    assert (
+        shapes(
+            tmp_path,
+            "Cache cache; Node *out; init(&cache, a, b, &out, n);",
+            """
+        typedef struct { const int *view; } Cache;
+        int read_value(const int *i) { return *i; }
+        void clear(Cache *c) { c->view = NULL; }
+        void init(Cache *c, Node *p, Node *items, Node **out, int flag) {
+            Node *node = fresh();
+        """
+            + actions
+            + "}",
+        )
+        == []
+    )
+
+
 @pytest.mark.parametrize("address", ["&data[i]", "data + (i)", "i + data", "&i[data]"])
 def test_indexed_addresses_and_element_uses(tmp_path: Path, address: str) -> None:
     [result] = shapes(
