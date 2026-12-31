@@ -92,7 +92,7 @@ def _mixed_arguments(
 
     def word(expr: Cursor) -> bool:
         ty = expr.type.get_canonical()
-        return (
+        return bool(
             T.UINT.value <= ty.kind.value <= T.INT128.value and ty.get_size() == width
         )
 

@@ -142,8 +142,8 @@ class _Body:
                 if place and place.kind == K.DECL_REF_EXPR and _pointer(place):
                     self.env[place.referenced] = {unwrap(arg): "out"}
             if _pointer(node):
-                callee = next(node.get_children())
-                signature = callee.type.get_canonical().get_pointee().spelling
+                callback = next(node.get_children())
+                signature = callback.type.get_canonical().get_pointee().spelling
                 return {node: "callback:" + signature}
             return {}
         key = symbol(fn)
@@ -382,7 +382,9 @@ def _consumers(
 
 
 def _contains(block: Cursor, node: Cursor) -> bool:
-    return block.extent.start.offset <= node.location.offset < block.extent.end.offset
+    return bool(
+        block.extent.start.offset <= node.location.offset < block.extent.end.offset
+    )
 
 
 def _duplicate_returns(

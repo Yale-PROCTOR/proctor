@@ -728,8 +728,8 @@ class _Body:
                 effect = through
                 if effect == "write" and len(summary.entries) > 1:
                     effect = "read"
-            if effect and (path := project(slot.path)):
-                self.use_entry(replace(slot, path=path), effect, e)
+            if effect and (actual_path := project(slot.path)):
+                self.use_entry(replace(slot, path=actual_path), effect, e)
         for i, r in enumerate(args):
             self.access(r, e, _WRITE.get(name) == i)
         if name in _DROP and args and (arg := args[0]):
