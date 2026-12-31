@@ -1,5 +1,5 @@
 id = "nontype"
-version = "0.10.15"
+version = "0.10.16"
 description = "Analyze and restructure C code before C2Rust, using one session and the supplied C tests."
 exec = ["uv", "run", "--project", "../..", "python3", "main.py"]
 

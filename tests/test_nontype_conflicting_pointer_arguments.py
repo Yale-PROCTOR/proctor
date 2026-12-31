@@ -500,3 +500,134 @@ def test_local_allocation_and_cleanup_are_not_replacement(tmp_path: Path) -> Non
         }
         """,
     )
+
+
+def test_live_lookup_and_saved_scope_across_callback(tmp_path: Path) -> None:
+    [finding] = conflicts(
+        tmp_path,
+        """
+        typedef struct { int value; } Entry;
+        typedef struct { Entry **entries; int count; } Scope;
+        typedef struct Engine { Scope *active; void (*watch)(struct Engine *); } Engine;
+        Entry *lookup(Scope *scope, int index) { return scope->entries[index]; }
+        void update(Engine *e) { lookup(e->active, 0)->value++; }
+        void run(int mode, Engine *e) { if (mode) e->watch(e); }
+        Entry *set(Engine *e, int index) {
+            Scope *saved = e->active;
+            Entry *item = lookup(saved, index);
+            run(1, e);
+            e->active = saved;
+            return item;
+        }
+        int main(void) {
+            Entry v = {1}, *entries[] = {&v};
+            Scope s = {entries, 1};
+            Engine e = {&s, update};
+            return set(&e, 0)->value;
+        }
+        """,
+    )
+    assert finding.bindings == ("run argument 2", "item", "saved")
+    call, *details = finding.evidence
+    assert call.location.function == "set" and call.location.line == 11
+    assert {e.location.line for e in details} == {6, 12, 13}
+    assert any("item" in e.detail and e.location.line == 13 for e in details)
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ("replace(s); return p->value;", 1),
+        ("if (n) replace(s); return p->value;", 1),
+        ("if (n) { replace(s); return 0; } return p->value;", 0),
+        ("replace(s); p = lookup(s); return p->value;", 0),
+        ("replace(s); if (n) p = lookup(s); return p->value;", 1),
+        ("Entry **slot = &p; replace(s); *slot = lookup(s); return p->value;", 0),
+        ("while (n--) { p->value++; replace(s); } return 0;", 1),
+        ("while (n--) { p = lookup(s); p->value++; replace(s); } return 0;", 0),
+        ("replace(other); return p->value;", 0),
+        ("tick(s); return p->value;", 0),
+        ("update(s); return p->value;", 1),
+        ("update(s); return p->tag;", 0),
+        ("lookup(s); return p->value;", 0),
+        ("replace(s); return p != 0;", 0),
+        ("int value = p->value; replace(s); return value;", 0),
+        ("s->current = 0; replace(s); return p->value;", 0),
+    ],
+)
+def test_live_borrow_flow(tmp_path: Path, body: str, expected: int) -> None:
+    found = conflicts(
+        tmp_path,
+        f"""
+        typedef struct {{ int value, tag; }} Entry;
+        typedef struct {{ Entry *current, *other; int count; }} State;
+        Entry *lookup(State *s) {{ return s->current; }}
+        void change(Entry *p) {{ ++p->value; }}
+        void update(State *s) {{ change(lookup(s)); }}
+        void tick(State *s) {{ ++s->count; change(s->other); }}
+        void replace(State *s) {{ s->current = s->other; }}
+        int test(State *s, State *other, int n) {{
+            Entry *p = lookup(s);
+            {body}
+        }}
+        int main(int argc, char **argv) {{
+            Entry a = {{0}}, b = {{0}};
+            State s = {{&a, &b}}, t = {{&b, &a}};
+            return test(&s, &t, argc);
+        }}
+        """,
+    )
+    assert len(found) == expected
+
+
+def test_reallocation_across_units_and_taken_value(tmp_path: Path) -> None:
+    (tmp_path / "types.h").write_text(
+        """
+        typedef struct { char *bytes; } Buffer;
+        void grow(Buffer *);
+        """
+    )
+    [finding] = conflicts(
+        tmp_path,
+        """
+        #include "types.h"
+        char *take(Buffer *b) { char *old = b->bytes; b->bytes = 0; return old; }
+        int test(Buffer *a, Buffer *b) {
+            char *taken = take(a);
+            char *p = b->bytes + 1;
+            grow(a);
+            grow(b);
+            return *taken + *p;
+        }
+        int main(void) { Buffer a = {0}, b = {0}; return test(&a, &b); }
+        """,
+        helper="""
+        #include "types.h"
+        #include <stdlib.h>
+        void grow(Buffer *b) { b->bytes = realloc(b->bytes, 64); }
+        """,
+    )
+    assert finding.bindings == ("grow argument 1", "p")
+    assert finding.evidence[0].location.line == 8
+    assert any(e.location.function == "grow" for e in finding.evidence)
+
+
+def test_inline_table_and_independent_field(tmp_path: Path) -> None:
+    [finding] = conflicts(
+        tmp_path,
+        """
+        typedef struct { int value; } Entry;
+        typedef struct { Entry entries[4], spare; } State;
+        Entry *lookup(State *s, int i) { return &s->entries[i]; }
+        void tick(State *s) { s->spare.value++; }
+        void update(State *s, int i) { s->entries[i].value++; }
+        int test(State *s, int i) {
+            Entry *p = lookup(s, i);
+            tick(s);
+            update(s, i);
+            return p->value;
+        }
+        int main(void) { State s = {0}; return test(&s, 2); }
+        """,
+    )
+    assert finding.bindings == ("update argument 1", "p")

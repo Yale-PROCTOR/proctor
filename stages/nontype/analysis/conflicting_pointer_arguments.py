@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import combinations
 
@@ -72,6 +73,9 @@ def _width(expr: Cursor) -> int:
     return (ty.element_type if ty.kind in _ARRAY else ty.get_pointee()).get_size()
 
 
+type _Path = tuple[Cursor | None, ...]
+
+
 @dataclass(frozen=True)
 class _Place:
     # The projection records pointer loads. The address of p, p itself and
@@ -79,10 +83,13 @@ class _Place:
     root: Cursor
     loads: tuple[int, ...] = ()
     offset: int | None = 0
+    # Inline fields refine effects even when a variable subscript loses
+    # the byte offset. Storage identity still uses the actual address.
+    inline: _Path = field(default=(), compare=False)
 
-    def shift(self, delta: int | None) -> _Place:
+    def shift(self, delta: int | None, path: _Path = ()) -> _Place:
         offset = None if self.offset is None or delta is None else self.offset + delta
-        return _Place(self.root, self.loads, offset)
+        return _Place(self.root, self.loads, offset, self.inline + path)
 
     @property
     def storage(self) -> tuple[Cursor, tuple[int, ...]]:
@@ -91,6 +98,26 @@ class _Place:
 
 type Values = frozenset[_Place]
 type Env = dict[_Place, Values]
+
+
+@dataclass(frozen=True)
+class _Borrow:
+    site: Cursor
+    argument: int
+    local: Cursor
+    path: _Path
+
+
+@dataclass
+class _Flow:
+    env: Env = field(default_factory=dict)
+    pending: frozenset[_Borrow] = frozenset()
+
+    def copy(self) -> _Flow:
+        return _Flow(self.env.copy(), self.pending)
+
+    def join(self, other: _Flow) -> _Flow:
+        return _Flow(_join(self.env, other.env), self.pending | other.pending)
 
 
 def _load(env: Env, slot: _Place) -> Values:
@@ -292,10 +319,17 @@ def _disjoint_on_entry(
 @dataclass
 class _Summary:
     access: dict[int, int] = field(default_factory=dict)
-    returns: set[tuple[int, int | None]] = field(default_factory=set)
+    returns: set[tuple[int, int | None, _Path]] = field(default_factory=set)
     # A lookup can return a child of an input without returning the input.
-    children: set[tuple[int, Cursor | None]] = field(default_factory=set)
+    children: set[tuple[int, _Path]] = field(default_factory=set)
     releases: set[int] = field(default_factory=set)
+    # Field paths from a parameter to a write or to a forwarded argument.
+    writes: dict[int, dict[_Path, Cursor]] = field(
+        default_factory=lambda: defaultdict(dict)
+    )
+    forwards: dict[int, set[tuple[_Path, Cursor, int]]] = field(
+        default_factory=lambda: defaultdict(set)
+    )
 
 
 def _field_name(member: Cursor) -> str:
@@ -309,15 +343,38 @@ class _Body:
         self.params = {p: i for i, p in enumerate(fn.get_arguments()) if _pointer(p)}
         self.summaries = summaries
         self.summary = _Summary()
-        self.env: Env = {}
+        self.flow = _Flow()
+        self.uses: dict[tuple[_Borrow, Cursor | None], Cursor] = {}
+        self.callbacks: set[str] = set()
         self.conflicts: dict[Cursor, dict[tuple[int, int], str]] = defaultdict(dict)
-        self.owners: dict[
-            tuple[Cursor, tuple[int, ...]], set[tuple[_Place, Cursor | None]]
-        ] = defaultdict(set)
+        self.owners: dict[tuple[Cursor, tuple[int, ...]], set[tuple[_Place, _Path]]] = (
+            defaultdict(set)
+        )
         self.freed: dict[_Place, Cursor] = {}
         self.candidates: dict[tuple[Cursor, int, int], set[Cursor]] = defaultdict(set)
 
-    def access(self, places: Values, mode: int) -> None:
+    @property
+    def env(self) -> Env:
+        return self.flow.env
+
+    def origins(self, places: Values) -> Iterator[tuple[int, _Path]]:
+        for p in places:
+            if p.loads == (0,) and p.root in self.params:
+                yield self.params[p.root], p.inline
+            for owner, path in self.owners.get(p.storage, ()):
+                if owner.loads == (0,) and owner.root in self.params:
+                    yield self.params[owner.root], path + p.inline
+
+    def access(self, places: Values, mode: int, write: Cursor | None = None) -> None:
+        if write:
+            # Moving an erased payload between slots does not show that its
+            # contents change. A release or a write through it still counts.
+            if (
+                write.kind != K.MEMBER_REF_EXPR
+                or write.type.get_canonical().get_pointee().kind != T.VOID
+            ):
+                for i, path in self.origins(places):
+                    self.summary.writes[i].setdefault(path, write)
         for place in places:
             if place.loads == (0,) and place.root in self.params:
                 i = self.params[place.root]
@@ -330,18 +387,24 @@ class _Body:
                     self.env[loc] = _load(self.env, loc) | values
                 else:
                     self.env[loc] = values
+                    if not loc.loads and self.flow.pending:
+                        self.flow.pending = frozenset(
+                            b for b in self.flow.pending if b.local != loc.root
+                        )
 
-    def link(self, refs: Values, bases: Values, member: Cursor | None) -> None:
-        # Preserve the original owner through nested lookups. The last field
-        # identifies whose referent must be subject to replacement.
-        owners = set(bases)
+    def link(self, refs: Values, bases: Values, path: _Path) -> None:
+        # Bound repeated projections around loops while retaining the first
+        # fields of the owner and the last field used for release evidence.
+        owners = {(p, p.inline + path) for p in bases}
         for base in bases:
-            owners.update(p for p, _ in self.owners.get(base.storage, ()))
+            for p, prefix in self.owners.get(base.storage, ()):
+                full = prefix + base.inline + path
+                owners.add((p, full[:-1][:4] + full[-1:]))
         for ref in refs:
             if not ref.loads and ref.root.kind == K.VAR_DECL:
                 continue  # a separate object whose address was stored here
             self.owners[ref.storage].update(
-                (p, member) for p in owners if p.storage != ref.storage
+                (p, fields) for p, fields in owners if p.storage != ref.storage
             )
 
     def borrowed_arguments(
@@ -349,7 +412,8 @@ class _Body:
     ) -> None:
         for j, values in enumerate(refs):
             for value in values:
-                for origin, member in self.owners.get(value.storage, ()):
+                for origin, path in self.owners.get(value.storage, ()):
+                    member = path[-1]
                     if member is None or origin.offset is None:
                         continue
                     for i, owners in enumerate(refs):
@@ -363,11 +427,61 @@ class _Body:
                         ):
                             self.candidates[site, i, j].add(member)
 
+    def track_call(self, site: Cursor, args: list[Cursor], refs: list[Values]) -> None:
+        # Record forwarding even for recursive calls without a summary yet.
+        for j, values in enumerate(refs):
+            for i, path in self.origins(values):
+                self.summary.forwards[i].add((path, site, j))
+        if not self.env:
+            return
+        # A byte buffer in the first field can have the same address as a
+        # record without giving its consumer access to the record.
+        records = {
+            i: bases
+            for i, bases in enumerate(refs)
+            if bases and args[i].type.get_canonical().get_pointee().kind == T.RECORD
+        }
+        if not records:
+            return
+        live = set()
+        for slot, values in self.env.items():
+            if slot.loads or slot.root.kind != K.VAR_DECL or not _pointer(slot.root):
+                continue
+            for value in values:
+                for i, bases in records.items():
+                    if value.inline and any(p.storage == value.storage for p in bases):
+                        live.add(_Borrow(site, i, slot.root, value.inline))
+                for owner, path in self.owners.get(value.storage, ()):
+                    # A saved pointer may already have been detached. A link
+                    # installed in another field still exposes it to the call.
+                    if len(path) == 1 and (member := path[0]) and _pointer(member):
+                        loc = owner.shift(member.get_field_offsetof() // 8)
+                        if loc in self.env and not any(
+                            k.storage == owner.storage
+                            and any(r.storage == value.storage for r in vs)
+                            for k, vs in self.env.items()
+                        ):
+                            continue
+                    for i, bases in records.items():
+                        if any(
+                            p.storage == owner.storage
+                            and p.offset is not None
+                            and owner.offset is not None
+                            and p.offset
+                            <= owner.offset
+                            < p.offset + max(1, _width(args[i]))
+                            for p in bases
+                        ):
+                            live.add(_Borrow(site, i, slot.root, path + value.inline))
+        self.flow.pending |= live
+
     def call(self, node: Cursor) -> Values:
         args = list(node.get_arguments())
-        refs = [self.visit(a) for a in args]
         callee = node.referenced
         if not callee or callee.kind != K.FUNCTION_DECL:
+            # Without a parameter summary, merely passing a pointer does
+            # not demonstrate a read of its referent.
+            self.track_call(node, args, [self.visit(a, observe=False) for a in args])
             return self.opaque_result(node)
         summary = self.summaries.get(symbol(callee))
         name = callee.spelling.removeprefix("__builtin_")
@@ -376,12 +490,19 @@ class _Body:
             effects = _LIBRARY.get(name, ())
             summary = _Summary({i: mode for i, mode in enumerate(effects) if mode})
             if name in _RETURNS_DESTINATION:
-                summary.returns.add((0, 0))
+                summary.returns.add((0, 0, ()))
             if name in ("free", "realloc", "reallocarray"):
                 summary.releases.add(0)
 
+        refs = [
+            self.visit(a, observe=i in summary.access or i in summary.releases)
+            for i, a in enumerate(args)
+        ]
+        self.track_call(node, args, refs)
         for i in summary.releases:
             if i < len(refs):
+                for param, path in self.origins(refs[i]):
+                    self.summary.writes[param].setdefault(path, node)
                 for value in refs[i]:
                     self.freed[value] = node
                     if value.loads == (0,) and value.root in self.params:
@@ -392,7 +513,12 @@ class _Body:
         positions = []
         for i, mode in summary.access.items():
             if i < len(args) and refs[i]:
-                self.access(refs[i], mode)
+                self.access(refs[i], mode, node if library and mode & _WRITE else None)
+                if (
+                    mode & _WRITE
+                    and args[i].type.get_canonical().get_pointee().kind == T.POINTER
+                ):
+                    self.assign(refs[i], frozenset())
                 positions.append(i)
         # Crat handles these memory copies directly. Their effects still
         # matter in the access summaries of callers.
@@ -419,16 +545,21 @@ class _Body:
                             f"can overlap at {', '.join(sorted(shared))}"
                         )
         result = frozenset(
-            v.shift(delta)
-            for i, delta in summary.returns
+            v.shift(delta, path)
+            for i, delta, path in summary.returns
             if i < len(refs)
             for v in refs[i]
         )
         if not result or summary.children:
             child = self.opaque_result(node)
-            for i, member in summary.children:
+            for i, path in summary.children:
+                # A helper that also overwrites the source slot may return
+                # the value it removed. Treat that as a potential transfer.
+                write = summary.writes.get(i, {}).get(path)
+                if write and write.kind == K.MEMBER_REF_EXPR and _pointer(write):
+                    continue
                 if i < len(refs):
-                    self.link(child, refs[i], member)
+                    self.link(child, refs[i], path)
             result |= child
         return result
 
@@ -441,15 +572,29 @@ class _Body:
             if k.root == node:
                 del self.env[k]
             elif any(v.root == node for v in refs):
-                self.env[k] = frozenset(v for v in refs if v.root != node)
+                self.assign(
+                    frozenset({k}), frozenset(v for v in refs if v.root != node)
+                )
         return frozenset({_Place(node)})
 
-    def visit(self, expr: Cursor, address: bool = False) -> Values:
+    def visit(
+        self,
+        expr: Cursor,
+        address: bool = False,
+        observe: bool = True,
+        member: Cursor | None = None,
+    ) -> Values:
         node = unwrap(expr)
         k = node.kind
         if k == K.CALL_EXPR:
             return self.call(node)
         if k == K.DECL_REF_EXPR:
+            if node.referenced.kind == K.FUNCTION_DECL:
+                self.callbacks.add(symbol(node.referenced))
+            if observe and not address:
+                for borrow in self.flow.pending:
+                    if borrow.local == node.referenced:
+                        self.uses.setdefault((borrow, member), node)
             if (
                 not address
                 and not _pointer(node)
@@ -463,7 +608,7 @@ class _Body:
                 if parts and parts[-1].kind.is_expression():
                     values = self.visit(parts[-1])
                     if _pointer(node):
-                        self.env[_Place(node)] = values
+                        self.assign(frozenset({_Place(node)}), values)
                 return frozenset()
             if k == K.RETURN_STMT and parts:
                 values = self.visit(parts[0])
@@ -471,26 +616,31 @@ class _Body:
                     for val in values:
                         if val.loads == (0,) and val.root in self.params:
                             self.summary.returns.add(
-                                (self.params[val.root], val.offset)
+                                (self.params[val.root], val.offset, val.inline)
                             )
-                        for owner, member in self.owners.get(val.storage, ()):
+                        for owner, path in self.owners.get(val.storage, ()):
                             if owner.loads == (0,) and owner.root in self.params:
                                 self.summary.children.add(
-                                    (self.params[owner.root], member)
+                                    (self.params[owner.root], path + val.inline)
                                 )
                 return frozenset()
             if k == K.CONDITIONAL_OPERATOR:
-                self.visit(parts[0])
-                saved = self.env.copy()
+                self.visit(parts[0], observe=False)
+                saved = self.flow.copy()
                 yes = self.visit(parts[1])
-                self.env, saved = saved, self.env
+                self.flow, saved = saved, self.flow
                 no = self.visit(parts[2])
-                self.env = _join(saved, self.env)
+                self.flow = saved.join(self.flow)
                 return yes | no
             if k == K.MEMBER_REF_EXPR and parts:
-                bases = self.visit(parts[0], not _pointer(parts[0]))
+                bases = self.visit(
+                    parts[0], not _pointer(parts[0]), member=node.referenced
+                )
                 bits = node.referenced.get_field_offsetof()
-                places = _offset(bases, bits // 8 if bits >= 0 else None, 1)
+                places = frozenset(
+                    p.shift(bits // 8 if bits >= 0 else None, (node.referenced,))
+                    for p in bases
+                )
             elif k == K.ARRAY_SUBSCRIPT_EXPR:
                 bases = self.visit(parts[0])
                 self.visit(parts[1])
@@ -503,7 +653,7 @@ class _Body:
                     return self.visit(parts[0], True)
                 if op in ("++", "--"):
                     slots = self.visit(parts[0], True)
-                    self.access(slots, _READ | _WRITE)
+                    self.access(slots, _READ | _WRITE, unwrap(parts[0]))
                     if _pointer(node):
                         old = frozenset(
                             v for loc in slots for v in _load(self.env, loc)
@@ -519,7 +669,7 @@ class _Body:
                         )
                         return old if postfix else moved
                     return frozenset()
-                places = self.visit(parts[0])
+                places = self.visit(parts[0], observe=op != "!")
                 if op != "*":
                     return frozenset()
             elif k in (K.BINARY_OPERATOR, K.COMPOUND_ASSIGNMENT_OPERATOR):
@@ -528,7 +678,9 @@ class _Body:
                 if op == "=" or k == K.COMPOUND_ASSIGNMENT_OPERATOR:
                     values = self.visit(rhs)
                     slots = self.visit(lhs, True)
-                    self.access(slots, _WRITE if op == "=" else _READ | _WRITE)
+                    self.access(
+                        slots, _WRITE if op == "=" else _READ | _WRITE, unwrap(lhs)
+                    )
                     if _pointer(lhs):
                         if op != "=":
                             old = frozenset(
@@ -542,13 +694,14 @@ class _Body:
                             )
                         self.assign(slots, values)
                     return values
-                left = self.visit(lhs)
+                inspect = op in ("==", "!=", "<", "<=", ">", ">=", "&&", "||")
+                left = self.visit(lhs, observe=not inspect)
                 if op in ("&&", "||"):
-                    before = self.env.copy()
-                    self.visit(rhs)
-                    self.env = _join(before, self.env)
+                    before = self.flow.copy()
+                    self.visit(rhs, observe=False)
+                    self.flow = before.join(self.flow)
                     return frozenset()
-                right = self.visit(rhs)
+                right = self.visit(rhs, observe=not inspect)
                 if op == ",":
                     return right
                 if op in ("+", "-") and _pointer(node):
@@ -579,7 +732,7 @@ class _Body:
                     # the containing table known. No direct overlap follows.
                     refs = frozenset({_Place(node, offset=None)})
                 self.link(
-                    refs, bases, node.referenced if k == K.MEMBER_REF_EXPR else None
+                    refs, bases, (node.referenced if k == K.MEMBER_REF_EXPR else None,)
                 )
             return refs
         return frozenset()
@@ -588,7 +741,7 @@ class _Body:
         entry, edges = _graph(
             next(c for c in self.fn.get_children() if c.kind == K.COMPOUND_STMT)
         )
-        incoming = {entry: {}}
+        incoming = {entry: _Flow()}
         work = deque([entry])
         queued = {entry}
         while work:
@@ -596,16 +749,30 @@ class _Body:
             queued.remove(node)
             if node is None:
                 continue
-            self.env = incoming[node].copy()
+            self.flow = incoming[node].copy()
             if node.kind not in (K.FOR_STMT, K.LABEL_STMT):
-                self.visit(node)
-            for target in edges[node]:
+                self.visit(node, observe=False)
+            out = self.flow
+            for index, target in enumerate(edges[node]):
                 if target is None:
                     continue
+                self.flow = out
+                if len(edges[node]) == 2:
+                    cond = unwrap(node)
+                    negated = cond.kind == K.UNARY_OPERATOR and operator(cond) == "!"
+                    if negated:
+                        cond = unwrap(next(cond.get_children()))
+                    if (
+                        cond.kind == K.DECL_REF_EXPR
+                        and _pointer(cond)
+                        and index == (0 if negated else 1)
+                    ):
+                        self.flow = out.copy()
+                        self.assign(frozenset({_Place(cond.referenced)}), frozenset())
                 merged = (
-                    _join(incoming[target], self.env)
+                    incoming[target].join(self.flow)
                     if target in incoming
-                    else self.env
+                    else self.flow
                 )
                 if incoming.get(target) != merged:
                     incoming[target] = merged
@@ -614,6 +781,7 @@ class _Body:
                         work.append(target)
 
         if self.conflicts:
+            envs = {n: flow.env for n, flow in incoming.items()}
             predecessors = defaultdict(list)
             for src, dsts in edges.items():
                 if src in incoming:
@@ -624,7 +792,7 @@ class _Body:
                     args = list(site.get_arguments())
                     for i, j in list(pairs):
                         if _disjoint_on_entry(
-                            site, args[i], args[j], incoming, predecessors
+                            site, args[i], args[j], envs, predecessors
                         ):
                             del pairs[i, j]
 
@@ -639,7 +807,8 @@ class _Body:
                 owner.root in self.params and owner.loads for owner, _ in origins
             ):
                 continue
-            for owner, member in origins:
+            for owner, path in origins:
+                member = path[-1]
                 if member:
                     self.access(frozenset({owner}), _WRITE)
                     invalidated[symbol(member)] = Evidence(
@@ -690,20 +859,139 @@ class _Body:
                 )
 
 
+def _related(left: _Path, right: _Path) -> bool:
+    for a, b in zip(left, right):
+        if a is b:
+            continue
+        if not a or not b or a.spelling != b.spelling:
+            return False
+        if a != b and symbol(a) != symbol(b):
+            return False
+    return True
+
+
+def _mutation(
+    borrow: _Borrow,
+    member: Cursor | None,
+    body: _Body,
+    functions: dict[str, Cursor],
+    callbacks: dict[str, set[str]],
+) -> tuple[Cursor, Cursor] | None:
+    # Follow only arguments that can lead to this field. An indirect call
+    # can reenter the owner through a registered function of the same type.
+    pending = deque([(borrow.site, borrow.argument, borrow.path, member)])
+    seen = set()
+    while pending:
+        site, i, path, field = pending.popleft()
+        access = (*path, field) if field else path
+        callee = site.referenced
+        if callee and callee.kind == K.FUNCTION_DECL:
+            targets = [symbol(callee)]
+        else:
+            ty = next(site.get_children()).type.get_canonical().get_pointee()
+            targets = sorted(callbacks.get(ty.spelling, ()))
+        for key in targets:
+            if (key, i, path, field) in seen or key not in body.summaries:
+                continue
+            seen.add((key, i, path, field))
+            summary = body.summaries[key]
+            if i in summary.releases:
+                continue
+            for changed, write in summary.writes.get(i, {}).items():
+                if len(changed) >= len(path) and _related(access, changed):
+                    return functions[key], write
+            # On reentry use the caller's own writes. Following all outgoing
+            # calls again conflates separate branches of the original call.
+            if functions[key] == body.fn and site != borrow.site:
+                continue
+            for prefix, call, j in sorted(
+                summary.forwards.get(i, ()), key=lambda p: (p[1].location.offset, p[2])
+            ):
+                if _related(access, prefix):
+                    pending.append(
+                        (
+                            call,
+                            j,
+                            path[len(prefix) :],
+                            field if len(prefix) <= len(path) else None,
+                        )
+                    )
+    return None
+
+
+def _live_borrows(
+    project: Project, bodies: list[_Body], callbacks: set[str]
+) -> Iterator[ConflictingPointerArguments]:
+    targets = defaultdict(set)
+    functions = {symbol(fn): fn for fn in project.functions}
+    for key in sorted(callbacks & functions.keys()):
+        targets[functions[key].type.get_canonical().spelling].add(key)
+    for body in bodies:
+        groups: dict[tuple[Cursor, int], dict[Cursor, tuple[Evidence, Evidence]]] = (
+            defaultdict(dict)
+        )
+        # Prefer the shortest path to the local and its first observed use.
+        for (borrow, member), use in sorted(
+            body.uses.items(),
+            key=lambda item: (
+                len(item[0][0].path),
+                item[1].location.offset,
+                tuple(f.spelling if f else "" for f in item[0][0].path),
+            ),
+        ):
+            group = borrow.site, borrow.argument
+            if borrow.local in groups.get(group, {}):
+                continue
+            if effect := _mutation(borrow, member, body, functions, targets):
+                fn, write = effect
+                groups[group][borrow.local] = (
+                    Evidence(
+                        project.location(use, body.fn),
+                        f"Uses {borrow.local.spelling} after the call without refreshing the pointer",
+                    ),
+                    Evidence(
+                        project.location(write, fn),
+                        f"{fn.spelling} can change the storage borrowed by {borrow.local.spelling}",
+                    ),
+                )
+        for (site, i), uses in groups.items():
+            name = site.spelling or "indirect call"
+            names = sorted(v.spelling for v in uses)
+            yield ConflictingPointerArguments(
+                f"Live borrow across {name}",
+                (f"{name} argument {i + 1}", *names),
+                (
+                    Evidence(
+                        project.location(site, body.fn),
+                        f"Argument {i + 1} can affect {', '.join(names)} across this call",
+                    ),
+                    *sorted({e for pair in uses.values() for e in pair}),
+                ),
+            )
+
+
 def analyze_conflicting_pointer_arguments(
     project: Project,
 ) -> list[ConflictingPointerArguments]:
     summaries = {}
     invalidations = {}
     pending = []
+    callbacks = {
+        symbol(n.referenced)
+        for var in project.globals
+        for n in var.walk_preorder()
+        if n.kind == K.DECL_REF_EXPR and n.referenced.kind == K.FUNCTION_DECL
+    }
     for fn in project.functions:
         body = _Body(fn, summaries)
         body.run()
         summaries[symbol(fn)] = body.summary
+        callbacks.update(body.callbacks)
         invalidations.update(body.invalidations(project))
-        if body.conflicts or body.candidates:
+        if body.conflicts or body.candidates or body.uses:
             pending.append(body)
     # Recursive calls and replacement commands can follow the borrow in
     # traversal order. Resolve them once all direct summaries are available.
     findings = {f for body in pending for f in body.findings(project, invalidations)}
+    findings.update(_live_borrows(project, pending, callbacks))
     return sorted(findings, key=lambda f: (f.evidence, f.bindings))

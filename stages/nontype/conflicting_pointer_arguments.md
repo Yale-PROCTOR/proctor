@@ -1,7 +1,7 @@
 ## Conflicting pointer arguments
 
-The evidence groups argument positions at one call and describes how the
-callee accesses them. Check all callers and the order of reads and writes.
+The evidence identifies overlapping arguments or a borrow into an owner.
+Check all callers and the order of reads and writes.
 
 **Overlapping storage.** When two parameters always refer to the same
 object, merge their roles into one mutable parameter. For example, change
@@ -27,3 +27,13 @@ the needed data before the call and release the copy after its last use,
 including on failure. Copying a pointer or a record containing that
 pointer still shares its storage. If updates must remain visible, pass
 the owner and a stable position or key and look up the data when needed.
+
+**Borrow used after a call.** A local pointer can remain live across
+`run(ctx)` even when the call takes only the owner. Check the later use,
+including a return or restoration of a saved link. A callback can replace
+or change the entry while the call runs. When the caller needs the current
+value, save a stable key or index before the call and look up the same
+entry again afterward. Preserve its original scope even if the active
+scope changes. Copying a watched value before running its callback can
+return stale data. Check that any saved index survives insertions, moves
+and deletions, and handle missing entries according to the original behavior.
