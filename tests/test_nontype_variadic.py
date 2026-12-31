@@ -111,3 +111,87 @@ def test_adjusted_parameter_and_unrelated_pointers(tmp_path: Path) -> None:
     assert isinstance(finding, Variadic)
     assert finding.bindings == ("use",)
     assert "args uses va_list (Decayed)" in finding.evidence[0].detail
+
+
+def test_runtime_format_reads_mixed_words_through_cursor(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        source="""
+        #include <stdint.h>
+        #include <stdio.h>
+        int main(int n, char **args) {
+            uintptr_t words[4], *end = words;
+            *end++ = (uintptr_t)args[0];
+            *end++ = n;
+            *end++ = (uintptr_t)args[1];
+            uintptr_t *frame = end - 3;
+            return printf((char *)frame[0], frame[1], frame[2]);
+        }
+        """,
+    )
+    [finding] = analyze(tmp_path, cc, families=("variadic",))
+    assert finding.bindings == ("main", "printf")
+    assert finding.evidence[0].location.line == 10
+
+
+def test_runtime_format_repacked_addresses(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        source="""
+        #include <stdint.h>
+        #include <stdio.h>
+        char *lookup(uintptr_t);
+        uintptr_t resolve(uintptr_t);
+        int main(int n, char **args) {
+            uintptr_t words[2] = {1, 2};
+            char *fmt = lookup(words[0]);
+            uintptr_t value = words[1];
+            if (*fmt == 's') value = (uintptr_t)lookup(value);
+            typedef uintptr_t Word;
+            fprintf(stderr, fmt, lookup(words[0]), (Word)value, (long)value);
+            char out[80];
+            return snprintf(out, sizeof out, args[0], resolve(words[1]));
+        }
+        """,
+        helper="""
+        #include <stdint.h>
+        char *lookup(uintptr_t);
+        uintptr_t resolve(uintptr_t value) {
+            char *text = lookup(value);
+            return text ? (uintptr_t)text : value;
+        }
+        """,
+    )
+    found = analyze(tmp_path, cc, families=("variadic",))
+    assert [f.bindings for f in found] == [("main", "fprintf"), ("main", "snprintf")]
+    assert found[0].evidence[0].detail.endswith("trailing argument 2")
+
+
+def test_typed_dynamic_formats_and_shared_storage(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        source="""
+        #include <stdint.h>
+        #include <stdio.h>
+        char *gettext(const char *);
+        char *lookup(uintptr_t);
+        int main(int n, char **args) {
+            uintptr_t words[3];
+            *words = (uintptr_t)args[0];
+            words[1] = n;
+            words[2] = n + 1;
+            char *fmt = lookup(words[0]);
+            printf(fmt, words[1], words[2]);
+            printf((char *)words[0], words[1]);
+            uintptr_t value = n ? (uintptr_t)args[0] : (uintptr_t)n;
+            printf(fmt, lookup(value), (int)value);
+            printf(fmt, (long)value);
+            printf("number %lu", value);
+            printf(gettext("number %lu"), value);
+            const char *translated = gettext("number %lu");
+            printf(translated, value);
+            return printf(n ? "%lu" : "%lx", value);
+        }
+        """,
+    )
+    assert not analyze(tmp_path, cc, families=("variadic",))
