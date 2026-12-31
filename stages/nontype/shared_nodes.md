@@ -34,5 +34,8 @@ iteration order and reachability. Keep live indices stable across growth
 and reuse a slot only after its previous lifetime ends. Keep collection
 and reclamation behavior, including unreachable cycles. For a queue,
 head and tail positions in owned storage may suffice. For secondary
-lookups, store positions in the primary collection. Avoid duplicating
-shared nodes or retaining pointers across movement of the storage.
+lookups, store positions in the primary collection. If a small record
+only holds an index and related data, prefer storing it by value in the
+collection when its address and shared identity are unobservable.
+Avoid duplicating shared nodes or retaining pointers across movement of
+the storage.
