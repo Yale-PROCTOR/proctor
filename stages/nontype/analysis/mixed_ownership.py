@@ -114,7 +114,7 @@ class _Flow:
         self.params = {symbol(f): list(f.get_arguments()) for f in project.functions}
         self.bindings: dict[str, Cursor] = {}
         self.borrowed: dict[Node, Cursor] = {}
-        self.allocations: set[Node] = set()
+        self.allocations: dict[Node, Cursor] = {}
         self.subobjects: dict[Cursor, list[Node]] = {}
         self.recovered: set[Node] = set()
         self.released: dict[Node, Cursor] = {}
@@ -126,7 +126,8 @@ class _Flow:
             list
         )
         self.actuals: dict[tuple[Node, Node], Cursor] = {}
-        self.writes: dict[tuple[Node, Node], Cursor] = {}
+        self.writes: dict[tuple[Node, str], Cursor] = {}
+        self.argv: list[Node] = []
         self.addresses: dict[Cursor, str] = {}
         self.loads: set[Node] = set()
         self.stores: set[Node] = set()
@@ -239,7 +240,7 @@ class _Flow:
         for src in self.values(value):
             self.copies[src].extend(targets)
             for dst in targets:
-                if dst in self.bindings and self.bindings[dst].kind == K.FIELD_DECL:
+                if isinstance(dst, str):
                     self.writes.setdefault((src, dst), value)
                     self.context[value] = self.function
 
@@ -266,7 +267,7 @@ class _Flow:
         if not fn or fn.kind != K.FUNCTION_DECL:
             return
         if fn.spelling in ALLOCATORS:
-            self.allocations.add(node)
+            self.allocations[node] = self.function
         if fn.spelling in _RELEASE:
             for source in self.values(next(node.get_arguments())):
                 self.released.setdefault(source, node)
@@ -289,6 +290,10 @@ class _Flow:
             if param in self.stores:
                 for slot in self.indirect(sources, True):
                     self.calls["*" + param].append((slot, args))
+            if "*" + param in self.stores:
+                # A helper can append to (*table)[i] through &table.
+                for slot in self.indirect(self.indirect(sources, False), True):
+                    self.calls["**" + param].append((slot, args))
         for target, sources in args.items():
             for src in sources:
                 self.arguments[src].append(target)
@@ -300,6 +305,21 @@ class _Flow:
 
     def scan(self, function: Cursor) -> None:
         self.function = function
+        if function.kind == K.FUNCTION_DECL and function.spelling == "main":
+            params = list(function.get_arguments())
+            if len(params) >= 2:
+                vector = params[1].type.get_canonical()
+                entry = (
+                    vector.element_type
+                    if vector.kind in _ARRAY
+                    else vector.get_pointee()
+                )
+                if entry.kind == T.POINTER and entry.get_pointee().kind in (
+                    T.CHAR_S,
+                    T.CHAR_U,
+                ):
+                    key = self.binding(params[1])
+                    self.argv.extend((key, "*" + key))
         for node in function.walk_preorder():
             kind = node.kind
             if kind == K.CALL_EXPR:
@@ -360,6 +380,10 @@ class _Flow:
                             if (actual, site) not in added:
                                 added.add((actual, site))
                                 self.copies[actual].append(site)
+                                if isinstance(site, str) and (
+                                    call := self.actuals.get((actual, param))
+                                ):
+                                    self.writes.setdefault((actual, site), call)
                                 changed = True
             if not changed:
                 break
@@ -376,6 +400,64 @@ class _Flow:
                 if ptr in self.stores:
                     self.copies["*" + ptr].append(slot)
 
+    def argument_findings(
+        self,
+        shared: set[Node],
+        allocated: dict[Node, Node],
+        backward: dict[Node, Node],
+        conflicts: set[Node],
+    ) -> list[MixedOwnership]:
+        incoming, _ = _propagate(
+            self.argv, self.copies, self.returns, self.arguments, shared
+        )
+        candidates = (allocated.keys() & backward.keys()) - conflicts
+        reports = []
+        for (src, slot), site in self.writes.items():
+            if src not in incoming or slot not in candidates:
+                continue
+            decl = self.bindings.get(slot.removeprefix("*"))
+            if not decl or decl.kind == K.PARM_DECL:
+                continue
+            if slot.startswith("*") or decl.type.get_canonical().kind in _ARRAY:
+                name = _name(decl) + "[]"
+            elif decl.kind == K.FIELD_DECL and src in allocated:
+                # Disjoint collections may use the same record declaration.
+                # Require both origins to reach a common write to that field.
+                name = _name(decl)
+            else:
+                continue
+            candidates.remove(slot)
+            while src not in self.argv:
+                site = self.actuals.get((incoming[src], src), site)
+                src = incoming[src]
+            origin = release = slot
+            while origin not in self.allocations:
+                origin = allocated[origin]
+            while release not in self.released:
+                release = backward[release]
+            call = self.released[release]
+            reports.append(
+                MixedOwnership(
+                    "Borrowed arguments and ownership of released storage",
+                    (name,),
+                    (
+                        Evidence(
+                            self.project.location(site, self.context[site]),
+                            f"Borrowed argument storage reaches {name}",
+                        ),
+                        Evidence(
+                            self.project.location(origin, self.allocations[origin]),
+                            f"Allocated storage reaches {name}",
+                        ),
+                        Evidence(
+                            self.project.location(call, self.context[call]),
+                            f"Entry passed to {call.spelling}",
+                        ),
+                    ),
+                )
+            )
+        return reports
+
     def findings(self) -> list[MixedOwnership]:
         self.summarize()
         self.link_indirect()
@@ -386,8 +468,14 @@ class _Flow:
             or decl.semantic_parent.kind == K.TRANSLATION_UNIT
             or decl.storage_class == StorageClass.STATIC
         }
+        # Equally short witnesses can include long-lived buffers registered
+        # at startup. Prefer later allocations for the release evidence.
         allocated, _ = _propagate(
-            self.allocations, self.copies, self.returns, self.arguments, shared
+            list(reversed(self.allocations)),
+            self.copies,
+            self.returns,
+            self.arguments,
+            shared,
         )
         # Indirect loads and arrays of pointers merge different slots.
         # One may hold the allocation and another a position within it.
@@ -430,7 +518,7 @@ class _Flow:
             if result in borrowed_here and result in conflicts:
                 copies.setdefault(result, []).extend(s for s in sites if s in conflicts)
         aliases = _reverse(copies)
-        reports = []
+        reports = self.argument_findings(shared, allocated, backward, conflicts)
         for key in self.bindings:
             if key not in conflicts:
                 continue
@@ -468,7 +556,11 @@ class _Flow:
                             f"Passed to {_name(self.bindings[target])}",
                         )
                     )
-                if value := self.writes.get((release, target)):
+                if (
+                    target in self.bindings
+                    and self.bindings[target].kind == K.FIELD_DECL
+                    and (value := self.writes.get((release, target)))
+                ):
                     evidence.append(
                         Evidence(
                             self.project.location(value, self.context[value]),
