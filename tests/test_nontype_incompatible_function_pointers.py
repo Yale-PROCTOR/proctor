@@ -1,4 +1,4 @@
-"""Function pointer conversions in independent C projects."""
+"""Function pointer conversions and unions in independent C projects."""
 
 import json
 import subprocess
@@ -84,6 +84,96 @@ def test_qualifiers_and_unrelated_conversions(tmp_path: Path) -> None:
             char *(*same)(char *) = identity;
             char s[2] = "x";
             return ((char *(*)(char *))same)(s) == s;
+        }
+        """,
+    )
+    assert analyze(tmp_path, cc, families=FAMILY) == []
+
+
+def test_tagged_registration_union_across_units(tmp_path: Path) -> None:
+    (tmp_path / "hooks.h").write_text(
+        """
+        typedef void (*Notify)(int);
+        typedef int (*Lookup)(const char *);
+        typedef union {
+            Notify notify;
+            Lookup lookup;
+        } Hook;
+        void install(int key, Hook hook);
+        """
+    )
+    cc = database(
+        tmp_path,
+        source="""
+        #include "hooks.h"
+        static void notify(int value) {}
+        int main(void) { install(0, (Hook){.notify = notify}); }
+        """,
+        other="""
+        #include "hooks.h"
+        static struct { Notify notify; Lookup lookup; } hooks;
+        void install(int key, Hook hook) {
+            if (key) hooks.lookup = hook.lookup;
+            else hooks.notify = hook.notify;
+        }
+        """,
+    )
+    [finding] = analyze(tmp_path, cc, families=FAMILY)
+    assert finding.bindings == ("notify", "lookup")
+    notify, lookup = finding.evidence
+    assert [(e.location.file, e.location.line) for e in finding.evidence] == [
+        ("hooks.h", 5),
+        ("hooks.h", 6),
+    ]
+    assert "void (*)(int)" in notify.detail
+    assert "int (*)(const char *)" in lookup.detail
+
+
+def test_nested_stored_union_checks_all_pairs(tmp_path: Path) -> None:
+    cc = database(
+        tmp_path,
+        source="""
+        struct State {
+            union {
+                int (*unspecified)();
+                int (*number)(int);
+                int (*text)(const char *);
+            };
+            struct State *next;
+        };
+        static struct State states[2];
+        int get(int value) { return value; }
+        int main(void) {
+            states[0].number = get;
+            return states[0].text != 0;
+        }
+        """,
+    )
+    [finding] = analyze(tmp_path, cc, families=FAMILY)
+    assert finding.bindings == ("unspecified", "number", "text")
+    assert [e.location.line for e in finding.evidence] == [4, 5, 6]
+
+
+def test_compatible_unions_and_unrelated_headers(tmp_path: Path) -> None:
+    (tmp_path / "extra.h").write_text(
+        """
+        union Unused { void (*a)(int); int (*b)(char *); };
+        static void unused(void) { union Unused u; }
+        #pragma GCC system_header
+        union System { void (*a)(int); int (*b)(char *); };
+        """
+    )
+    cc = database(
+        tmp_path,
+        source="""
+        #include "extra.h"
+        typedef const char *(*Query)(const int *);
+        int main(void) {
+            union System external;
+            union { Query query; char *(*other)(int *); } compatible;
+            union { Query query; int *value; void (**indirect)(int); } single;
+            struct { Query query; void (*notify)(int); } independent;
+            return 0;
         }
         """,
     )

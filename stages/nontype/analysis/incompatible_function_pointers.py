@@ -1,9 +1,10 @@
-"""Find reachable conversions between incompatible C function pointers."""
+"""Find reachable conversions and unions of incompatible C function pointers."""
 
 from collections import Counter
 from dataclasses import dataclass
+from itertools import combinations
 
-from clang.cindex import CursorKind as K, Type, TypeKind as T, conf
+from clang.cindex import Cursor, CursorKind as K, Type, TypeKind as T, conf
 
 from .project import Evidence, Location, Project
 
@@ -75,13 +76,62 @@ def _compatible(a: Type, b: Type) -> bool:
     return bool(unqualified(a) == unqualified(b))
 
 
+def _collect_records(ty: Type, records: set[Cursor]) -> None:
+    ty = ty.get_canonical()
+    while ty.kind == T.POINTER or ty.kind in _ARRAYS:
+        ty = ty.get_pointee() if ty.kind == T.POINTER else ty.element_type
+    if ty.kind != T.RECORD:
+        return
+    record = ty.get_declaration()
+    if record in records or record.location.is_in_system_header:
+        return
+    records.add(record)
+    for field in ty.get_fields():
+        _collect_records(field.type, records)
+
+
+def _union_finding(
+    project: Project, union: Cursor
+) -> IncompatibleFunctionPointers | None:
+    members = []
+    for field in union.type.get_fields():
+        ty = field.type.get_canonical()
+        if ty.kind == T.POINTER and ty.get_pointee().kind in _FUNCTIONS:
+            members.append((field, ty))
+    # An unspecified parameter list can match two mutually incompatible prototypes.
+    if all(_compatible(a, b) for (_, a), (_, b) in combinations(members, 2)):
+        return None
+    return IncompatibleFunctionPointers(
+        "Union contains incompatible function pointers",
+        tuple(field.spelling for field, _ in members),
+        tuple(
+            Evidence(
+                project.location(field, field if union.is_anonymous() else union),
+                f"Union member {field.spelling} has type {ty.spelling}",
+            )
+            for field, ty in members
+        ),
+    )
+
+
 def analyze_incompatible_function_pointers(
     project: Project,
 ) -> list[IncompatibleFunctionPointers]:
     findings = set()
+    records: set[Cursor] = set()
     for owner in [*project.globals, *project.functions]:
         occurrences: Counter[Location] = Counter()
         for node in owner.walk_preorder():
+            # Follow types used by the executable, including unions nested in
+            # records, without scanning unrelated definitions in headers.
+            if node.kind in (
+                K.TYPE_REF,
+                K.STRUCT_DECL,
+                K.UNION_DECL,
+                K.DECL_REF_EXPR,
+                K.CALL_EXPR,
+            ):
+                _collect_records(node.type, records)
             if node.kind not in (K.CSTYLE_CAST_EXPR, K.UNEXPOSED_EXPR):
                 continue
             target = node.type.get_canonical()
@@ -118,4 +168,7 @@ def analyze_incompatible_function_pointers(
                     (Evidence(loc, detail),),
                 )
             )
+    for record in records:
+        if record.kind == K.UNION_DECL and (finding := _union_finding(project, record)):
+            findings.add(finding)
     return sorted(findings, key=lambda f: f.evidence)
