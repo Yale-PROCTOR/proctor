@@ -36,6 +36,13 @@ def _field(node: Cursor) -> str:
     return f"field:{symbol(node.referenced)}"
 
 
+def _addressed(node: Cursor) -> Cursor | None:
+    node = unwrap(node)
+    if node.kind == K.UNARY_OPERATOR and operator(node) == "&":
+        return unwrap(next(node.get_children()))
+    return None
+
+
 def _place(node: Cursor) -> tuple[Cursor, ...]:
     """A declaration path distinguishes a->value from b->value on detachment."""
     node = unwrap(node)
@@ -57,12 +64,17 @@ class _Body:
         self,
         function: Cursor,
         functions: dict[str, list[Cursor]],
-        forwarded: dict[str, int],
+        known: dict[str, _Body],
     ):
         self.function = function
         self.key = symbol(function)
         self.functions = functions
-        self.forwarded = forwarded
+        self.known = known
+        self.forwarded: int | None = None
+        self.writes: dict[str, set[str]] = defaultdict(set)
+        self.changes: dict[str, list[Cursor]] = defaultdict(list)
+        self.comparisons: list[tuple[Cursor, str, Values, Cursor]] = []
+        self.iterations: list[tuple[Cursor, Cursor]] = []
         self.env: Environment = {}
         self.params: dict[str, Cursor] = {}
         self.moved: set[Cursor] = set()
@@ -82,7 +94,7 @@ class _Body:
         if self.returned:
             for i, arg in enumerate(function.get_arguments()):
                 if set(self.returned.values()) == {symbol(arg)}:
-                    forwarded[self.key] = i
+                    self.forwarded = i
 
     def assign(self, lhs: Cursor, values: Values) -> None:
         if lhs.kind in (K.VAR_DECL, K.DECL_REF_EXPR):
@@ -99,7 +111,12 @@ class _Body:
                 if values and current == values:
                     self.env[local] = {lhs: field}
             if lhs.kind == K.MEMBER_REF_EXPR:
+                self.changes[field].append(lhs)
                 self.detach(lhs)
+        elif lhs.kind == K.UNARY_OPERATOR and operator(lhs) == "*":
+            out = unwrap(next(lhs.get_children()))
+            if out.kind == K.DECL_REF_EXPR and out.referenced.kind == K.PARM_DECL:
+                self.writes[symbol(out.referenced)].update(values.values())
 
     def detach(self, place: Cursor, *, owner_freed: bool = False) -> None:
         for local, current in self.env.items():
@@ -120,11 +137,10 @@ class _Body:
         if not fn or fn.kind != K.FUNCTION_DECL:
             # A callback writing through &p may supply a replacement. Its
             # caller may use a flag to choose this replacement over a copy.
-            for arg in map(unwrap, args):
-                if arg.kind == K.UNARY_OPERATOR and operator(arg) == "&":
-                    place = unwrap(next(arg.get_children()))
-                    if place.kind == K.DECL_REF_EXPR and _pointer(place):
-                        self.env[place.referenced] = {arg: "out"}
+            for arg in args:
+                place = _addressed(arg)
+                if place and place.kind == K.DECL_REF_EXPR and _pointer(place):
+                    self.env[place.referenced] = {unwrap(arg): "out"}
             if _pointer(node):
                 callee = next(node.get_children())
                 signature = callee.type.get_canonical().get_pointee().spelling
@@ -132,15 +148,40 @@ class _Body:
             return {}
         key = symbol(fn)
         if key in self.functions:
-            for param, actual in zip(self.functions[key], sources):
-                if actual and _pointer(param):
-                    self.uses[symbol(param)].append((node, actual))
-            if key in self.forwarded and self.forwarded[key] < len(sources):
-                return sources[self.forwarded[key]]
+            callee = self.known.get(key)
+            if callee:
+                for field in callee.changes:
+                    self.changes[field].append(node)
+            for param, actual, arg in zip(self.functions[key], sources, args):
+                if not _pointer(param):
+                    continue
+                target = symbol(param)
+                if actual:
+                    self.uses[target].append((node, actual))
+                # A wrapper can return the match written by a helper through
+                # &local, or the supplied pointer if the helper installed it.
+                elif callee and target in callee.writes and (place := _addressed(arg)):
+                    writes = callee.writes[target]
+                    if place.kind == K.MEMBER_REF_EXPR:
+                        self.changes[_field(place)].append(node)
+                    elif (
+                        place.kind == K.DECL_REF_EXPR
+                        and _pointer(place)
+                        and not self.env.get(place.referenced)
+                        and len(writes) == 1
+                    ):
+                        self.env[place.referenced] = {arg: next(iter(writes))}
+            if (
+                callee
+                and callee.forwarded is not None
+                and callee.forwarded < len(sources)
+            ):
+                return sources[callee.forwarded]
             return {node: key} if _pointer(node) else {}
         name = fn.spelling
         if name in _RELEASE and sources:
             self.uses["release"].append((node, sources[0]))
+            self.changes["release"].append(node)
             if name in ("free", "__builtin_free"):
                 self.detach(args[0], owner_freed=True)
         if name in ALLOCATORS or (
@@ -158,7 +199,20 @@ class _Body:
         return {}
 
     def branch(self, children: list[Cursor]) -> Values:
-        self.walk(children[0])
+        test = unwrap(children[0])
+        op = operator(test) if test.kind == K.BINARY_OPERATOR else None
+        mismatch = 1 if op == "!=" else 2
+        if op in ("==", "!=") and mismatch < len(children):
+            lhs, rhs = map(unwrap, test.get_children())
+            left, right = self.walk(lhs), self.walk(rhs)
+            if len(left) == len(right) == 1:
+                for expr, arg, result in ((lhs, left, right), (rhs, right, left)):
+                    if expr.kind == K.DECL_REF_EXPR:
+                        self.comparisons.append(
+                            (children[mismatch], expr.spelling, arg, next(iter(result)))
+                        )
+        else:
+            self.walk(test)
         before = self.env.copy()
         yes = self.walk(children[1])
         after = self.env
@@ -229,6 +283,9 @@ class _Body:
                 self.walk(operand)
             return {}
         if kind in (K.FOR_STMT, K.WHILE_STMT):
+            for test in map(unwrap, children[:-1]):
+                if test.kind == K.CALL_EXPR:
+                    self.iterations.append((test, children[-1]))
             if kind == K.FOR_STMT and len(children) == 4:
                 # Visit the initializer once and the step after the body.
                 self.walk(children.pop(0))
@@ -324,10 +381,99 @@ def _consumers(
     return consumed, transfers
 
 
+def _contains(block: Cursor, node: Cursor) -> bool:
+    return block.extent.start.offset <= node.location.offset < block.extent.end.offset
+
+
+def _duplicate_returns(
+    project: Project, bodies: list[_Body], outputs: dict[str, set[str]]
+) -> dict[str, tuple[Evidence, Evidence]]:
+    """Find arguments installed in a field or replaced by an existing match."""
+    stores: dict[str, Sites] = defaultdict(dict)
+    results = {}
+    for body in bodies:
+        for target, uses in body.uses.items():
+            for site, values in uses:
+                for param in body.params.keys() & values.values():
+                    if target.startswith("field:"):
+                        stores[param][target] = body.function, site
+                    elif site.kind == K.CALL_EXPR:
+                        stores[param].update(stores.get(target, {}))
+
+        if len(body.returned) < 2:
+            continue
+        for param in body.params:
+            for field, (owner, store) in stores.get(param, {}).items():
+                # The accepted path can return the argument itself or read
+                # the slot it just populated.
+                installed = {
+                    node
+                    for node, key in body.returned.items()
+                    if key == param
+                    or node == store
+                    or (
+                        node.location.offset > store.location.offset
+                        and _place(node) == _place(store)
+                    )
+                }
+                if not installed:
+                    continue
+                aliases = _propagate(outputs, {field})
+                for ret, values in body.uses[body.key]:
+                    if any(
+                        n not in installed and k in aliases for n, k in values.items()
+                    ):
+                        results[param] = (
+                            Evidence(
+                                project.location(store, owner), "Input retained here"
+                            ),
+                            Evidence(
+                                project.location(ret, body.function),
+                                "Can return an existing match",
+                            ),
+                        )
+    return results
+
+
+def _iterator_copy(
+    callee: _Body, call: Cursor, read: Cursor
+) -> tuple[Cursor, Cursor] | None:
+    """Match the caller's iterator field to a copy from a still-attached slot."""
+    field = _field(read)
+    if "release" in callee.changes or len(callee.changes.get(field, ())) != 1:
+        return None
+    for param, arg in zip(callee.function.get_arguments(), call.get_arguments()):
+        if _place(_addressed(arg) or arg) != _place(read)[:-1]:
+            continue
+        for site, values in callee.uses.get(field, ()):
+            if _place(site)[:-1] != (param,) or len(values) != 1:
+                continue
+            ((source, key),) = values.items()
+            if source.kind != K.MEMBER_REF_EXPR or key in callee.changes:
+                continue
+            # A record copied from a slot still shares that slot's pointers.
+            # A record freshly constructed in the iterator may own its fields.
+            owner = unwrap(next(source.get_children()))
+            if owner.kind == K.DECL_REF_EXPR and not _pointer(owner):
+                init = list(owner.referenced.get_children())
+                if not init or unwrap(init[-1]).kind not in (
+                    K.ARRAY_SUBSCRIPT_EXPR,
+                    K.MEMBER_REF_EXPR,
+                    K.UNARY_OPERATOR,
+                ):
+                    continue
+            return source, site
+    return None
+
+
 def analyze_ownership_transfer(project: Project) -> list[OwnershipTransfer]:
     functions = {symbol(f): list(f.get_arguments()) for f in project.functions}
-    forwarded: dict[str, int] = {}
-    bodies = [_Body(f, functions, forwarded) for f in project.functions]
+    by_key: dict[str, _Body] = {}
+    bodies = []
+    for function in project.functions:
+        body = _Body(function, functions, by_key)
+        by_key[body.key] = body
+        bodies.append(body)
     released = _releases(bodies)
     outputs: dict[str, set[str]] = defaultdict(set)
     borrowed: set[str] = {"view"}
@@ -344,6 +490,8 @@ def analyze_ownership_transfer(project: Project) -> list[OwnershipTransfer]:
     # report each forwarding wrapper again.
     fresh, views = fresh - views, views - fresh
     retained = _caller_retains(bodies, fresh)
+    duplicates = _duplicate_returns(project, bodies, outputs)
+    iterators: dict[tuple[Cursor, Cursor, Cursor], list[Evidence]] = defaultdict(list)
 
     reports = []
     for body in bodies:
@@ -358,6 +506,48 @@ def analyze_ownership_transfer(project: Project) -> list[OwnershipTransfer]:
             )
 
         consumed, transfers = _consumers(body, released)
+        for branch, name, supplied, call in body.comparisons:
+            ((origin, key),) = supplied.items()
+            release = consumed.get(origin)
+            if key not in fresh or not release or not _contains(branch, release):
+                continue
+            for param, uses in body.uses.items():
+                if param not in duplicates or (call, supplied) not in uses:
+                    continue
+                report(
+                    "rejection",
+                    name,
+                    "Caller releases a rejected argument by comparing pointer identity",
+                    evidence(origin, "Fresh input"),
+                    evidence(call, "Caller passes the input"),
+                    *duplicates[param],
+                    evidence(release, "Caller releases the unmatched input"),
+                )
+
+        for call, loop in body.iterations:
+            if not call.referenced or not (
+                callee := by_key.get(symbol(call.referenced))
+            ):
+                continue
+            for read, use in consumed.items():
+                if (
+                    read.kind != K.MEMBER_REF_EXPR
+                    or not _contains(loop, read)
+                    or not _contains(loop, use)
+                ):
+                    continue
+                if copy := _iterator_copy(callee, call, read):
+                    source, site = copy
+                    if any(
+                        _contains(loop, change)
+                        and change.location.offset < use.location.offset
+                        for key in (_field(source), _field(site))
+                        for change in body.changes.get(key, ())
+                    ):
+                        continue
+                    iterators[callee.function, source, site].append(
+                        evidence(use, "Caller consumes the iterator value")
+                    )
         mixed: set[Cursor] = set()
         for target, site, origins in transfers:
             if "out" in origins.values():
@@ -460,4 +650,23 @@ def analyze_ownership_transfer(project: Project) -> list[OwnershipTransfer]:
                     evidence(owned, "Owned value"),
                     evidence(consumed[owned], "Ownership passed on or released"),
                 )
+    for (function, source, site), consumers in iterators.items():
+        binding = f"{function.spelling}.{site.spelling}"
+        reports.append(
+            OwnershipTransfer(
+                "Iterator exposes an attached value for cleanup",
+                (binding,),
+                (
+                    Evidence(
+                        project.location(source, function),
+                        "Pointer still held by the source record",
+                    ),
+                    Evidence(
+                        project.location(site, function), "Iterator exposes a copy"
+                    ),
+                    *consumers,
+                ),
+                "iteration",
+            )
+        )
     return sorted(reports, key=lambda issue: (issue.evidence, issue.bindings))
