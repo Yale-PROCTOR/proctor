@@ -292,6 +292,220 @@ def test_write_through_saved_entry_after_reading_base(tmp_path: Path) -> None:
     assert any(e.detail == "Write through parts[0]" for e in finding.evidence)
 
 
+def test_registration_helper_and_scanned_table(tmp_path: Path) -> None:
+    [finding] = positions(
+        tmp_path,
+        """
+        static int count;
+        static void append(char ***table, char *p) { (*table)[count++] = p; }
+        static char *find(char **table, int key) {
+            for (int i = 0; i < count; i++)
+                if (table[i][0] == key) return table[i];
+            return 0;
+        }
+        int main(void) {
+            char text[4] = {0}, other[4] = {0}, *slots[2], **index = slots;
+            append(&index, text);
+            append(&index, other);
+            text[0] = 1;
+            return *find(index, 1);
+        }
+        """,
+    )
+    assert finding.family == "local_cursor"
+    assert [e.detail for e in finding.evidence] == [
+        "slots[*] retains text",
+        "Write through text",
+        "Access through slots[*]",
+    ]
+
+
+def test_registered_record_array_behind_a_wrapper(tmp_path: Path) -> None:
+    [finding] = positions(
+        tmp_path,
+        """
+        struct Span { int length; char *bytes; };
+        struct Set { struct Span *items; };
+        static char *first(struct Span *item) { return item->bytes; }
+        static char *find(struct Set *s, int n) {
+            for (int i = 0; i < n; i++) {
+                char *p = first(&s->items[i]);
+                if (p) return p;
+            }
+            return 0;
+        }
+        int main(void) {
+            char text[4], other[4];
+            struct Span items[2];
+            items[0] = (struct Span){.bytes = text, .length = 4};
+            items[1] = (struct Span){4, other};
+            struct Set set = {items};
+            text[0] = 1;
+            return *find(&set, 2);
+        }
+        """,
+    )
+    assert finding.bindings == ("items.bytes", "text")
+    assert finding.evidence[0].detail == "items[0].bytes retains text"
+
+
+def test_appended_record_initializer_and_reverse_lookup(tmp_path: Path) -> None:
+    [finding] = positions(
+        tmp_path,
+        """
+        struct Slot { char *buf; };
+        struct Table { struct Slot rows[2]; int used; };
+        static void add(struct Table *t, char *buf) {
+            t->rows[t->used++] = (struct Slot){buf};
+        }
+        static char *find(struct Table *t) {
+            for (int i = t->used - 1; i >= 0; --i)
+                if (t->rows[i].buf) return t->rows[i].buf;
+            return 0;
+        }
+        int main(void) {
+            char bytes[8];
+            struct Table table = {0};
+            add(&table, bytes);
+            bytes[0] = 1;
+            return *find(&table);
+        }
+        """,
+    )
+    assert finding.bindings == ("bytes", "table.rows.buf")
+
+
+def test_linked_registration_through_helpers(tmp_path: Path) -> None:
+    [finding] = positions(
+        tmp_path,
+        """
+        struct Link { int *data; struct Link *next; };
+        static struct Link *head;
+        static void push(struct Link *link, int *p) {
+            link->data = p;
+            link->next = head;
+            head = link;
+        }
+        static void add(int *p) {
+            static struct Link entries[2];
+            static int used;
+            push(&entries[used++], p);
+        }
+        static int *find(int value) {
+            for (struct Link *p = head; p; p = p->next)
+                if (*p->data == value) return p->data;
+            return 0;
+        }
+        int main(void) {
+            int a[2] = {0}, b[2] = {0};
+            add(a);
+            add(b);
+            a[0] = 5;
+            return *find(5);
+        }
+        """,
+    )
+    assert finding.bindings == ("a", "head.data")
+
+
+def test_computed_table_lookup_after_writing_retained_buffer(tmp_path: Path) -> None:
+    [finding] = positions(
+        tmp_path,
+        """
+        static char *select_byte(char **pages, unsigned offset) {
+            return pages[offset / 8] + (offset % 8);
+        }
+        int main(int argc, char **argv) {
+            char bytes[8] = {0}, *pages[] = {bytes};
+            bytes[1] = 7;
+            return *select_byte(pages, argc % 8);
+        }
+        """,
+    )
+    assert finding.bindings == ("bytes", "pages")
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        "*select_byte(table.slots, 4)",
+        "first(&table) != 0",
+        "*table.slots[1]",
+    ],
+)
+def test_unselected_or_unused_pointer_table_entry(tmp_path: Path, read: str) -> None:
+    assert not positions(
+        tmp_path,
+        f"""
+        struct Table {{ char **slots; }};
+        static char *first(struct Table *t) {{ return t->slots[0]; }}
+        static char *select_byte(char **pages, int offset) {{
+            return pages[offset / 4] + offset % 4;
+        }}
+        int main(void) {{
+            char bytes[4], other[4] = {{0}}, *slots[] = {{0, other}};
+            struct Table table = {{slots}};
+            table.slots[0] = bytes;
+            bytes[0] = 1;
+            return {read};
+        }}
+        """,
+    )
+
+
+def test_indirect_write_through_returned_record_field(tmp_path: Path) -> None:
+    [finding] = positions(
+        tmp_path,
+        """
+        struct Buffer { char *start; };
+        static char *at(struct Buffer *b, int n) { return b->start + n; }
+        int main(void) {
+            char buf[2] = {0};
+            struct Buffer b = {buf};
+            int old = buf[1];
+            char *pos = at(&b, 1);
+            *pos = 3;
+            return old;
+        }
+        """,
+    )
+    assert finding.bindings == ("b.start", "buf")
+    assert any(e.detail == "Write through b.start" for e in finding.evidence)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "return *find(&a);",
+        "x[0] = 1; return find(&a) != 0;",
+        "x[0] = 1; char *p = find(&a); return p == x;",
+        "x[0] = 1; return *find(&b);",
+        "x[0] = 1; return *a.other;",
+        "x[0] = 1; put(&a, y); return *find(&a);",
+        "x[0] = 1; a.data = 0; return find(&a) ? *find(&a) : 0;",
+        "int old = *find(&a); x[0] = 1; return old;",
+        "a.other = x; *find(&a) = 1; return 0;",
+        "x[0] = 1; return *borrow(x);",
+    ],
+)
+def test_no_conflicting_access_via_registered_buffer(tmp_path: Path, body: str) -> None:
+    assert not positions(
+        tmp_path,
+        f"""
+        struct Set {{ char *data, *other; }};
+        static void put(struct Set *s, char *p) {{ s->data = p; }}
+        static char *find(struct Set *s) {{ return s->data; }}
+        static char *borrow(char *p) {{ return p; }}
+        int main(void) {{
+            char x[2] = {{0}}, y[2] = {{0}};
+            struct Set a = {{0, y}}, b = {{y, 0}};
+            put(&a, x);
+            {body}
+        }}
+        """,
+    )
+
+
 @pytest.mark.parametrize(
     "scan",
     [

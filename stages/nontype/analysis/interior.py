@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from clang.cindex import Cursor, CursorKind as K, StorageClass, TypeKind as T
 
@@ -75,16 +75,41 @@ class _Ref:
     table: Path | None = None
 
 
+@dataclass(frozen=True)
+class _Entry:
+    # A pointer field, a pointer array element, or a field in an array of
+    # records. A dynamic insertion can add several live entries to one path.
+    path: Path
+    index: int | str | None = None
+    in_record_array: bool = False
+
+    def member(self, field: Cursor) -> _Entry:
+        return _Entry((*self.path, field), self.index, self.index is not None)
+
+    @property
+    def label(self) -> str:
+        if self.index is None:
+            return _name(self.path)
+        if self.in_record_array:
+            return f"{_name(self.path[:-1])}[{self.index}].{self.path[-1].spelling}"
+        return f"{_name(self.path)}[{self.index}]"
+
+
 @dataclass
 class _Summary:
     # Parameter number and projected fields. Transfers are instantiated
     # separately at each call, so two uses of a helper never share a base.
     writes: set[tuple[int, Path]] = field(default_factory=set)
     returns: set[tuple[int, Path, bool]] = field(default_factory=set)
-    # A helper may access or return pointers from several distinct entries.
-    entries: set[tuple[int, int, str]] = field(default_factory=set)
+    # A registration and a lookup may be in separate helpers. Keep their
+    # projections relative to the parameter or global that owns the table.
+    params: dict[Cursor, int] = field(default_factory=dict)
+    retains: dict[_Entry, Path | None] = field(default_factory=dict)
+    entries: set[tuple[_Entry, str]] = field(default_factory=set)
+    # Table and offset parameters, and the number of bytes per entry.
+    segments: set[tuple[Path, int, int | None]] = field(default_factory=set)
     # Table and count parameters of a lookup returning a scanned entry.
-    scans: set[tuple[int, int]] = field(default_factory=set)
+    scans: set[tuple[Path, int]] = field(default_factory=set)
     allocates: bool = False
 
 
@@ -100,12 +125,12 @@ class _Use:
     writes: dict[int, Cursor] = field(default_factory=dict)
     end: int = 0
     carried: bool = False
-    entry: int | None = None
+    entry: _Entry | None = None
+    loads: dict[int, Cursor] = field(default_factory=dict)
 
     @property
     def label(self) -> str:
-        name = _name(self.path)
-        return name if self.entry is None else f"{name}[{self.entry}]"
+        return self.entry.label if self.entry else _name(self.path)
 
     def during(self, events: dict[int, Cursor]) -> Cursor | None:
         # Reading the base to create this cursor doesn't count as a conflict.
@@ -200,12 +225,12 @@ class _Body:
         self.analysis = analysis
         self.fn = function
         self.params = {p: i for i, p in enumerate(function.get_arguments())}
-        self.summary = _Summary()
+        self.summary = _Summary(params=self.params)
         self.alias: dict[Path, _Ref] = {}
         self.owners: dict[Cursor, set[Path]] = defaultdict(set)
         self.saved: dict[Path, list[tuple[Path, _Ref, Cursor]]] = defaultdict(list)
         self.active: dict[Path, _Use] = {}
-        self.entries: dict[tuple[Cursor, int], _Use] = {}
+        self.entries: dict[_Entry, dict[Path, _Use]] = {}
         self.loop: Cursor | None = None
         self.groups: dict[Path, list[_Use]] = defaultdict(list)
         self.positions: dict[Path, dict[_Ref, _Use]] = {}
@@ -238,7 +263,9 @@ class _Body:
             self.active[ref.path] = row
         return self.active[ref.path]
 
-    def access(self, ref: _Ref | None, e: Cursor, write: bool = False) -> None:
+    def access(
+        self, ref: _Ref | None, e: Cursor, write: bool = False, *, deref: bool = False
+    ) -> None:
         if not ref:
             return
         root = self.origin(ref).path
@@ -254,6 +281,8 @@ class _Body:
             row = self.use(ref)
             row.end = self.time
             (row.writes if write else row.reads)[self.time] = e
+            if deref and not write:
+                row.loads[self.time] = e
 
     def move(self, ref: _Ref, e: Cursor) -> None:
         orig = self.origin(ref)
@@ -269,8 +298,12 @@ class _Body:
 
     def assign(self, dst: Path, src: _Ref | None, e: Cursor) -> None:
         self.positions.pop(dst, None)
-        if self.entries:
-            self.entries = {k: v for k, v in self.entries.items() if v.path != dst}
+        if self.entries and not self.link_head(dst, src, e):
+            self.entries = {
+                k: v for k, v in self.entries.items() if k.path[: len(dst)] != dst
+            }
+        if self.analysis.local and len(dst) > 1:
+            self.save_entry(_Entry(dst), src, e)
         if not src or (src.table and not src.address):
             self.alias.pop(dst, None)
             self.active.pop(dst, None)
@@ -303,45 +336,134 @@ class _Body:
                 elif src.table and src.address:
                     self.positions[dst] = {src: row}
 
-    def entry_table(self, ref: _Ref) -> Cursor | None:
-        origin = self.origin(ref)
-        if origin.shifted or len(origin.path) != 1:
-            return None
-        return origin.path[0]
+    def member(self, decl: Cursor) -> Cursor:
+        # Header declarations have different cursors across translation units.
+        return self.analysis.fields.setdefault(symbol(decl), decl)
 
-    def save_entry(self, dst: Cursor, src: _Ref | None, e: Cursor) -> None:
+    def target(self, node: Cursor) -> _Entry | None:
+        """Identify the slot being initialized without loading its pointer."""
+        e = unwrap(node)
+        if e.kind == K.DECL_REF_EXPR:
+            ref = self.origin(_Ref((e.referenced,)))
+            return None if ref.shifted else _Entry(ref.path)
+        if e.kind == K.UNARY_OPERATOR and operator(e) == "*":
+            return self.target(next(e.get_children()))
+        if e.kind == K.MEMBER_REF_EXPR:
+            base = self.target(next(e.get_children()))
+            return base.member(self.member(e.referenced)) if base else None
+        if e.kind == K.ARRAY_SUBSCRIPT_EXPR:
+            array, subscript = e.get_children()
+            if base := self.target(array):
+                index = integer_constant(subscript)
+                return _Entry(base.path, index if index is not None else "*")
+        return None
+
+    def initialize(self, dst: _Entry, init: Cursor) -> None:
+        ty = init.type.get_canonical()
+        fields = list(ty.get_fields()) if ty.kind == T.RECORD else []
+        index = 0
+        for child in init.get_children():
+            first = next(child.get_children(), None)
+            if first and first.kind == K.MEMBER_REF:
+                index = next(
+                    (i for i, f in enumerate(fields) if f == first.referenced),
+                    len(fields),
+                )
+            if index < len(fields):
+                member = fields[index]
+                slot = dst.member(self.member(member))
+                kind = member.type.get_canonical().kind
+            elif ty.kind in _ARRAY:
+                slot = _Entry(dst.path, index)
+                kind = ty.element_type.get_canonical().kind
+            else:
+                self.visit(child)
+                continue
+            if (value := unwrap(child)).kind == K.INIT_LIST_EXPR:
+                self.initialize(slot, value)
+            else:
+                src = self.visit(child)
+                if kind == T.POINTER:
+                    self.save_entry(slot, src, child)
+            index += 1
+
+    def link_head(self, dst: Path, src: _Ref | None, e: Cursor) -> bool:
+        # Publishing the head of a linked registry also publishes the
+        # pointers in that node. Previous nodes stay reachable via the link.
+        if not src or not _persistent(dst[-1]):
+            return False
+        node = self.origin(src).path
+        fields = [
+            (k.path[-1], rows)
+            for k, rows in self.entries.items()
+            if k.path[:-1] == node
+        ]
+        if not any(dst in rows for _, rows in fields):
+            return False
+        for member, rows in fields:
+            for origin in rows:
+                if origin != dst:
+                    self.save_entry(_Entry(dst, "*").member(member), _Ref(origin), e)
+        return True
+
+    def save_entry(self, slot: _Entry, src: _Ref | None, e: Cursor) -> None:
+        path = slot.path
+        if len(path) == 1 and slot.index is None:
+            return
+        external = path[0] in self.params or _persistent(path[0])
+        base = self.origin(src) if src else None
+        if slot.index != "*":
+            self.entries.pop(slot, None)
+        if not base:
+            if external and slot.index != "*":
+                self.summary.retains[slot] = None
+            return
         if (
-            dst.kind != K.ARRAY_SUBSCRIPT_EXPR
-            or dst.type.get_canonical().kind != T.POINTER
+            base.path[0] == path[0]
+            or base.path[-1].type.get_canonical().kind not in _PTR
         ):
             return
-        array, subscript = dst.get_children()
-        table = unwrap(array)
-        if table.kind != K.DECL_REF_EXPR:
-            return
-        decl = self.entry_table(_Ref((table.referenced,)))
-        if decl is None or decl.kind != K.VAR_DECL or _persistent(decl):
-            return
-        index = integer_constant(subscript)
-        if index is None:
-            return
-        self.entries.pop((decl, index), None)
-        if src and (base := self.origin(src)).path != (decl,):
-            # Start the backing pointer's lifetime before recording the entry.
-            self.use(base)
-            row = _Use((decl,), self.time, e, entry=index)
-            self.entries[decl, index] = row
-            self.groups[base.path].append(row)
+        if external and base.path[0] in self.params:
+            self.summary.retains[slot] = base.path
+        # Start the backing pointer's lifetime before recording the entry.
+        self.use(base)
+        row = _Use(path, self.time, e, entry=slot)
+        self.entries[slot] = {**self.entries.get(slot, {}), base.path: row}
+        self.groups[base.path].append(row)
 
-    def use_entry(self, ref: _Ref, index: int, effect: str, e: Cursor) -> None:
-        table = self.entry_table(ref)
-        if table is None:
+    def use_entry(
+        self, slot: _Entry, effect: str, e: Cursor, limit: int | None = None
+    ) -> None:
+        path = slot.path
+        if path[0] in self.params or _persistent(path[0]):
+            self.summary.entries.add((slot, effect))
+        if effect not in ("read", "write"):
             return
-        if table in self.params:
-            self.summary.entries.add((self.params[table], index, effect))
-        elif row := self.entries.get((table, index)):
-            row.end = self.time
-            (row.writes if effect == "write" else row.reads)[self.time] = e
+        # A wrapper record may refer to a separately initialized table.
+        for i in range(1, len(path)):
+            if owner := self.entries.get(_Entry(path[:i])):
+                path = next(iter(owner)) + path[i:]
+        for key, rows in self.entries.items():
+            if key.path != path:
+                continue
+            if limit is not None and (
+                limit <= 0 or isinstance(key.index, int) and not 0 <= key.index < limit
+            ):
+                continue
+            # Reading the table pointer itself does not use its entries.
+            if slot.index is None and key.index is not None and not key.in_record_array:
+                continue
+            if (
+                isinstance(key.index, int)
+                and isinstance(slot.index, int)
+                and key.index != slot.index
+            ):
+                continue
+            for row in rows.values():
+                row.end = self.time
+                # With several possible results require a direct write.
+                write = effect == "write" and key.index == slot.index != "*"
+                (row.writes if write else row.reads)[self.time] = e
 
     def scan_counter(self, var: Cursor, step: Cursor) -> bool:
         # Accept one initialization (including a separate assignment) and
@@ -364,12 +486,26 @@ class _Body:
                 starts.extend(rest)
         return len(starts) == 1 and integer_constant(starts[0]) == 0
 
-    def scan_return(self, ref: _Ref, subscript: Cursor) -> None:
+    def lookup(self, ref: _Ref, subscript: Cursor) -> None:
+        root = self.origin(ref)
+        if root.shifted or root.path[0] not in self.params:
+            return
+        table = root.path
+        index = unwrap(subscript)
+        if index.kind == K.BINARY_OPERATOR and operator(index) == "/":
+            offset, stride = map(unwrap, index.get_children())
+            if offset.kind == K.DECL_REF_EXPR and offset.referenced in self.params:
+                self.summary.segments.add(
+                    (
+                        table,
+                        self.params[offset.referenced],
+                        integer_constant(stride),
+                    )
+                )
+            return
         # Recognize only the induction variable of a zero-based, unit-step
         # scan. An arbitrary subscript need not reach any retained entry.
-        table = self.entry_table(ref)
-        index = unwrap(subscript)
-        if not self.loop or table not in self.params or index.kind != K.DECL_REF_EXPR:
+        if not self.loop or index.kind != K.DECL_REF_EXPR:
             return
         var = index.referenced
         if var.kind != K.VAR_DECL or _persistent(var):
@@ -396,10 +532,12 @@ class _Body:
         if (
             left.kind == counter.kind == limit.kind == K.DECL_REF_EXPR
             and left.referenced == counter.referenced == var
-            and limit.referenced in self.params
             and self.scan_counter(var, step)
         ):
-            self.summary.scans.add((self.params[table], self.params[limit.referenced]))
+            if limit.referenced in self.params:
+                self.summary.scans.add((table, self.params[limit.referenced]))
+            elif _persistent(limit.referenced):
+                self.use_entry(_Entry(table, "*"), "return", index)
 
     def stores(self) -> None:
         for root, items in self.saved.items():
@@ -499,7 +637,9 @@ class _Body:
                         # Owners can be used before and after a temporary
                         # borrow. Require an actual use within the interval.
                         change = row.during(peer.writes)
-                        use = row.during(peer.reads)
+                        # A second publication of the base address does not
+                        # by itself compete with a write via the registry.
+                        use = row.during(peer.loads if row.entry else peer.reads)
                         if not change and not (use and row.writes):
                             continue
                     else:
@@ -548,33 +688,48 @@ class _Body:
                 )
 
     def call(self, e: Cursor, through: str) -> _Ref | None:
-        args = [self.visit(arg) for arg in e.get_arguments()]
         fn = e.referenced
+        name = fn.spelling if fn else ""
+        actuals = list(e.get_arguments())
+        args = [
+            self.visit(arg, through="write" if _WRITE.get(name) == i else "")
+            for i, arg in enumerate(actuals)
+        ]
         if not fn:
             return None
-        name = fn.spelling
         summary = self.analysis.summaries.get(symbol(fn), _Summary())
-        if through in ("read", "write") and summary.scans:
-            actuals = list(e.get_arguments())
-            for i, bound in summary.scans:
-                if max(i, bound) >= len(args) or not (arg := args[i]):
-                    continue
-                table = self.entry_table(arg)
-                if table is None:
-                    continue
-                limit = integer_constant(actuals[bound])
-                for slot, index in self.entries:
-                    if slot != table or index < 0:
-                        continue
-                    if limit is None or index < limit:
-                        # Any one of these entries may be selected. Require an
-                        # observed write to the backing buffer for a conflict.
-                        self.use_entry(arg, index, "read", e)
-        for i, index, effect in summary.entries:
+
+        def project(path: Path) -> Path | None:
+            if path[0] not in summary.params:
+                return path
+            i = summary.params[path[0]]
+            if i < len(args) and (arg := args[i]) and not self.origin(arg).shifted:
+                return self.origin(arg).path + path[1:]
+            return None
+
+        for entry, src in summary.retains.items():
+            if dst := project(entry.path):
+                base = project(src) if src else None
+                self.save_entry(
+                    replace(entry, path=dst), _Ref(base) if base else None, e
+                )
+        if through in ("read", "write"):
+            for path, offset, stride in summary.segments:
+                if offset < len(args) and (table := project(path)):
+                    value = integer_constant(actuals[offset])
+                    index = value // stride if stride and value is not None else "*"
+                    self.use_entry(_Entry(table, index), through, e)
+            for path, bound in summary.scans:
+                if bound < len(args) and (table := project(path)):
+                    limit = integer_constant(actuals[bound])
+                    self.use_entry(_Entry(table, "*"), "read", e, limit)
+        for slot, effect in summary.entries:
             if effect == "return":
                 effect = through
-            if effect and i < len(args) and (arg := args[i]):
-                self.use_entry(arg, index, effect, e)
+                if effect == "write" and len(summary.entries) > 1:
+                    effect = "read"
+            if effect and (path := project(slot.path)):
+                self.use_entry(replace(slot, path=path), effect, e)
         for i, r in enumerate(args):
             self.access(r, e, _WRITE.get(name) == i)
         if name in _DROP and args and (arg := args[0]):
@@ -627,6 +782,12 @@ class _Body:
         kind = e.kind
         self.time += 1
         if kind == K.DECL_REF_EXPR:
+            if (
+                through
+                and (src := self.alias.get((e.referenced,)))
+                and len(src.path) > 1
+            ):
+                self.use_entry(_Entry(src.path), through, e)
             return (
                 _Ref((e.referenced,))
                 if address or e.type.get_canonical().kind in _PTR
@@ -638,6 +799,13 @@ class _Body:
         if kind == K.VAR_DECL:
             if children:
                 init = children[-1]
+                if (
+                    self.analysis.local
+                    and init.kind == K.INIT_LIST_EXPR
+                    and e.type.get_canonical().kind in _ARRAY | {T.RECORD}
+                ):
+                    self.initialize(_Entry((e,)), init)
+                    return None
                 src = self.visit(init, load=True)
                 if e.type.get_canonical().kind == T.POINTER:
                     self.assign((e,), src, e)
@@ -653,6 +821,13 @@ class _Body:
             )
             if base:
                 origin = self.origin(base)
+                if (
+                    self.analysis.local
+                    and through
+                    and e.type.get_canonical().kind == T.POINTER
+                ):
+                    if slot := self.target(e):
+                        self.use_entry(slot, through, e)
                 # A field address in an indexed slot borrows the array,
                 # even when the slot is accessed through a temporary.
                 if (
@@ -664,17 +839,13 @@ class _Body:
                 if base.shifted and not address:
                     # Track the element access without merging pointer
                     # members from different array elements into one field.
-                    self.access(base, e, write)
+                    self.access(base, e, write, deref=True)
                     return None
                 if address or e.type.get_canonical().kind in _PTR:
-                    # Header fields in two translation units have different
-                    # libclang cursors even when they refer to the same slot.
-                    member = self.analysis.fields.setdefault(
-                        symbol(e.referenced), e.referenced
-                    )
+                    member = self.member(e.referenced)
                     table = origin.table if address else None
                     return _Ref(origin.path + (member,), table=table)
-                self.access(base, e, write)
+                self.access(base, e, write, deref=True)
             return None
         if kind == K.ARRAY_SUBSCRIPT_EXPR:
             ref = self.visit(children[0], through=effect)
@@ -682,12 +853,13 @@ class _Body:
             element = e.type.get_canonical()
             if self.analysis.local and through and ref and element.kind == T.POINTER:
                 if (index := integer_constant(children[1])) is not None:
-                    self.use_entry(ref, index, through, e)
+                    if not (origin := self.origin(ref)).shifted:
+                        self.use_entry(_Entry(origin.path, index), through, e)
                 elif through == "return":
-                    self.scan_return(ref, children[1])
+                    self.lookup(ref, children[1])
             if address and ref and element.kind != T.POINTER:
                 return _Ref(ref.path, True)
-            self.access(ref, e, write)
+            self.access(ref, e, write, deref=True)
             if (
                 self.analysis.local
                 and ref
@@ -718,7 +890,7 @@ class _Body:
                 if ref:
                     return _Ref(ref.path, ref.shifted, True, ref.table)
             elif op == "*":
-                self.access(ref, e, write)
+                self.access(ref, e, write, deref=True)
             elif op in ("++", "--") and ref:
                 self.move(ref, e)
                 return _Ref(ref.path, True)
@@ -728,14 +900,28 @@ class _Body:
             left, right = children
             mut = op == "=" or kind == K.COMPOUND_ASSIGNMENT_OPERATOR
             a = self.visit(left, mut, through=through if op in ("+", "-") else "")
+            if (
+                self.analysis.local
+                and op == "="
+                and unwrap(right).kind == K.COMPOUND_LITERAL_EXPR
+            ):
+                init = list(unwrap(right).get_children())[-1]
+                if init.kind == K.INIT_LIST_EXPR and (slot := self.target(left)):
+                    self.initialize(slot, init)
+                    return None
             b = self.visit(right, load=op == "=" and a is not None)
             if op == "=" and a:
                 self.assign(a.path, b, e)
                 if self.fresh(right):
                     self.owned(a.path)
                 return a
-            if op == "=" and self.analysis.local:
-                self.save_entry(unwrap(left), b, e)
+            if (
+                op == "="
+                and self.analysis.local
+                and e.type.get_canonical().kind == T.POINTER
+            ):
+                if slot := self.target(left):
+                    self.save_entry(slot, b, e)
             if op in ("+=", "-=") and a:
                 self.move(a, e)
                 return a
@@ -749,7 +935,8 @@ class _Body:
             self.access(b, e)
             return None
         if kind == K.RETURN_STMT and children:
-            ref = self.visit(children[0], through="return")
+            pointer = self.fn.result_type.get_canonical().kind == T.POINTER
+            ref = self.visit(children[0], through="return" if pointer else "")
             if ref:
                 self.access(ref, e)
                 orig = self.origin(ref)
@@ -783,6 +970,9 @@ class _Body:
         if kind in _LOOP and self.analysis.local:
             incoming = self.active.copy()
             outer, self.loop = self.loop, e
+            if kind == K.FOR_STMT and len(children) == 4:
+                # Follow the initial head before advancing to the next node.
+                children[2], children[3] = children[3], children[2]
         for c in children:
             self.visit(c)
         if kind in _LOOP and self.analysis.local:

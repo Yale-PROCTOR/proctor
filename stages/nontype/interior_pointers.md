@@ -25,9 +25,14 @@ r->data[r->next++] = byte;
 
 For local cursors, replace a position like `p = data + k` with an index
 initialized to `k`, or shorten the lifetime of the conflicting access.
-If a pointer array retains a second path to a mutable buffer, use the
-array entry for all accesses or store an index and look up the buffer
-when needed. Writes must remain visible through every lookup.
+
+Follow registration helpers and aggregate initializers into pointer
+tables, record fields and linked lists. If a lookup can reach a buffer
+that is still in direct use, keep one path to its storage. For example,
+pass the buffer separately to the lookup for the duration of each
+operation and keep only its range or ID in the registry. Alternatively,
+use the registry entry for all accesses. Preserve address arithmetic,
+lookup order and bounds. Writes must remain visible through every path.
 
 Use the original units and preserve backward movement, one-past positions,
 missing positions and sentinels. Keep offsets valid through compaction,
